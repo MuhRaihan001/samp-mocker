@@ -14,18 +14,29 @@ class SampMockClient {
 
   connect() {
     return new Promise((resolve, reject) => {
-      this.socket = net.createConnection(this.port, this.host, () => resolve());
-      this.socket.setEncoding('utf8');
+      let settled = false;
+      const socket = net.createConnection(this.port, this.host, () => {
+        settled = true;
+        resolve();
+      });
+      this.socket = socket;
+      socket.setEncoding('utf8');
 
-      this.socket.on('error', (err) => {
-        reject(err);
+      socket.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
         this._rejectAllPending(err);
       });
 
-      this.socket.on('data', (chunk) => this._onData(chunk));
+      socket.on('data', (chunk) => this._onData(chunk));
 
-      this.socket.on('close', () => {
-        this._rejectAllPending(new Error('connection to mock_bridge lost'));
+      socket.on('close', () => {
+        if (this.socket === socket) {
+          this.socket = null;
+        }
+        this._rejectAllPending(new Error('connection to pawn-mocker lost'));
       });
     });
   }
@@ -43,7 +54,7 @@ class SampMockClient {
     let idx;
 
     while ((idx = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, idx);
+      const line = this.buffer.slice(0, idx).replace(/\r$/, '');
       this.buffer = this.buffer.slice(idx + 1);
 
       if (!line.trim()) continue;
@@ -53,7 +64,7 @@ class SampMockClient {
         resp = JSON.parse(line);
         if (this.verbose) console.log('RESP', resp);
       } catch {
-        console.error('respon plugin bukan JSON valid, diabaikan:', line);
+        console.error('plugin response is not valid JSON, ignoring:', line);
         continue;
       }
 
@@ -61,7 +72,7 @@ class SampMockClient {
 
       if (id === undefined || !this.pending.has(id)) {
         if (this.verbose) {
-          console.warn('respon tanpa id yang cocok dengan pending request:', resp);
+          console.warn('response without matching pending request id:', resp);
         }
         continue;
       }
@@ -76,7 +87,7 @@ class SampMockClient {
   }
 
   _send(payload) {
-    if (!this.socket) {
+    if (!this.socket || this.socket.destroyed) {
       return Promise.reject(new Error('not connected yet, call .connect() first'));
     }
 
@@ -94,24 +105,42 @@ class SampMockClient {
     });
   }
 
-  invoke(name, params = []) {
-    return this._send({ action: 'invoke', name, params });
+  invoke(name, params = [], options = {}) {
+    return this._send({
+      action: 'invoke',
+      name,
+      params,
+      returnType: options.returnType,
+      amxIndex: options.amxIndex,
+    });
   }
 
-  trigger(name, params = []) {
-    return this.invoke(name, params);
+  trigger(name, params = [], options = {}) {
+    return this.invoke(name, params, options);
   }
 
-  mockCallback(name, params = []) {
-    return this.invoke(name, params);
+  mockCallback(name, params = [], options = {}) {
+    return this.invoke(name, params, options);
   }
 
-  getVar(name, type = 'i') {
-    return this._send({ action: 'getvar', name, type });
+  getVar(name, type = 'i', options = {}) {
+    return this._send({
+      action: 'getvar',
+      name,
+      type,
+      amxIndex: options.amxIndex,
+    });
   }
 
-  setVar(name, value, type = 'i') {
-    return this._send({ action: 'setvar', name, value, type });
+  setVar(name, value, type = 'i', options = {}) {
+    return this._send({
+      action: 'setvar',
+      name,
+      value,
+      type,
+      maxLen: options.maxLen,
+      amxIndex: options.amxIndex,
+    });
   }
 
   mockNative(name, options = {}) {
@@ -119,26 +148,61 @@ class SampMockClient {
       action: 'mocknative',
       name,
       returnValue: options.returnValue,
+      returnType: options.returnType,
       writes: options.writes,
+      sequence: options.sequence,
       // Type of each parameter for this native, index 0 = first param.
       // Example mysql_tquery(handle, query, callback, format, ...vararg):
       // ['i', 's', 's', 's'] -> param 3 (callback) & param 4 (format) will be
       // decoded as strings in getNativeCalls(), instead of raw AMX addresses.
       paramTypes: options.paramTypes,
+      amxIndex: options.amxIndex,
     });
   }
 
-  unmockNative(name) {
-    return this._send({ action: 'unmocknative', name });
+  spyNative(name, options = {}) {
+    return this._send({
+      action: 'spynative',
+      name,
+      paramTypes: options.paramTypes,
+      amxIndex: options.amxIndex,
+    });
   }
 
-  async getNativeCalls(name) {
-    const resp = await this._send({ action: 'getnativecalls', name });
+  unmockNative(name, options = {}) {
+    return this._send({
+      action: 'unmocknative',
+      name,
+      amxIndex: options.amxIndex,
+    });
+  }
+
+  async getNativeCalls(name, options = {}) {
+    const resp = await this._send({
+      action: 'getnativecalls',
+      name,
+      amxIndex: options.amxIndex,
+    });
     return resp.calls || [];
   }
 
-  resetMocks() {
-    return this._send({ action: 'resetmocks' });
+  clearNativeCalls(name, options = {}) {
+    return this._send({
+      action: 'clearnativecalls',
+      name,
+      amxIndex: options.amxIndex,
+    });
+  }
+
+  resetMocks(options = {}) {
+    return this._send({
+      action: 'resetmocks',
+      amxIndex: options.amxIndex,
+    });
+  }
+
+  listAmx() {
+    return this._send({ action: 'listamx' });
   }
 
   ping() {
@@ -154,7 +218,12 @@ class SampMockClient {
   }
 
   close() {
-    if (this.socket) this.socket.end();
+    if (this.socket) {
+      const socket = this.socket;
+      this.socket = null;
+      this.buffer = '';
+      socket.end();
+    }
   }
 }
 

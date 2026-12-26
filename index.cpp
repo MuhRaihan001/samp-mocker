@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -40,30 +41,40 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData) {
         }
     }
 
-
-    InitListenSocket(PAWN_MOCKER_PORT);
+    if (!InitListenSocket(PAWN_MOCKER_PORT)) {
+        return false;
+    }
 
     logprintf("[PAWN-MOCKER] listening on 127.0.0.1:%d (maxRecvBuffer=%zu bytes)", PAWN_MOCKER_PORT, g_maxRecvBuffer);
     return true;
 }
 
 PLUGIN_EXPORT void PLUGIN_CALL Unload() {
-    ResetAllMocks(g_amx);
+    ResetAllMocks(nullptr);
+    g_amxList.clear();
+    g_amx = nullptr;
     CloseSockets();
 }
 
 PLUGIN_EXPORT void PLUGIN_CALL AmxLoad(AMX *amx) {
-    if (!g_amx) {
-        g_amx = amx;
-        logprintf("[PAWN-MOCKER] AMX registered as callback target");
+    if (!IsAmxLoaded(amx)) {
+        g_amxList.push_back(amx);
+        if (!g_amx) {
+            g_amx = amx;
+        }
+        logprintf("[PAWN-MOCKER] AMX #%zu registered%s",
+            g_amxList.size() - 1,
+            g_amxList.size() == 1 ? " (default target)" : "");
     }
 }
 
 PLUGIN_EXPORT void PLUGIN_CALL AmxUnload(AMX *amx) {
-    if (g_amx == amx) {
-        ResetAllMocks(amx);
-        g_amx = nullptr;
+    ResetAllMocks(amx);
+    auto it = std::find(g_amxList.begin(), g_amxList.end(), amx);
+    if (it != g_amxList.end()) {
+        g_amxList.erase(it);
     }
+    g_amx = g_amxList.empty() ? nullptr : g_amxList[0];
 }
 
 PLUGIN_EXPORT void PLUGIN_CALL ProcessTick() {

@@ -1,14 +1,26 @@
 {
-  "name": "node",
+  "name": "pawn-mocker",
   "version": "1.0.0",
-  "main": "index.js",
+  "description": "Node.js client for the pawn-mocker SA-MP server plugin (unit testing & native mocking)",
+  "main": "client.js",
+  "types": "client.d.ts",
+  "files": [
+    "client.js",
+    "client.d.ts"
+  ],
   "scripts": {
     "test": "jest"
   },
-  "keywords": [],
+  "keywords": [
+    "samp",
+    "sa-mp",
+    "pawn",
+    "mock",
+    "testing",
+    "jest"
+  ],
   "author": "",
-  "license": "ISC",
-  "description": "",
+  "license": "MIT",
   "devDependencies": {
     "jest": "^30.4.2"
   }

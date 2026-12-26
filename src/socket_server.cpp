@@ -3,24 +3,36 @@
 #include "handlers.h"
 #include "../json.hpp"
 
+#include <string>
+
 #ifdef _WIN32
   #include <winsock2.h>
   #ifdef _MSC_VER
     #pragma comment(lib, "ws2_32.lib")
   #endif
   typedef int socklen_t;
+  typedef SOCKET SocketHandle;
+  static const SocketHandle INVALID_SOCKET_HANDLE = INVALID_SOCKET;
 #else
+  #include <cerrno>
   #include <sys/socket.h>
   #include <netinet/in.h>
   #include <arpa/inet.h>
   #include <unistd.h>
   #include <fcntl.h>
   #define closesocket close
+  typedef int SocketHandle;
+  static const SocketHandle INVALID_SOCKET_HANDLE = -1;
 #endif
 
 using json = nlohmann::json;
 
-static void SetNonBlocking(int sock) {
+static SocketHandle g_listenSocket = INVALID_SOCKET_HANDLE;
+static SocketHandle g_clientSocket = INVALID_SOCKET_HANDLE;
+static std::string g_recvBuffer;
+static std::string g_sendBuffer;
+
+static void SetNonBlocking(SocketHandle sock) {
 #ifdef _WIN32
     u_long mode = 1;
     ioctlsocket(sock, FIONBIO, &mode);
@@ -30,6 +42,65 @@ static void SetNonBlocking(int sock) {
 #endif
 }
 
+static bool IsWouldBlockError() {
+#ifdef _WIN32
+    int err = WSAGetLastError();
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+    return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINPROGRESS;
+#endif
+}
+
+static int GetLastSocketError() {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static void DisconnectClient(const char *reason, int errCode = 0) {
+    if (g_clientSocket != INVALID_SOCKET_HANDLE) {
+        closesocket(g_clientSocket);
+        g_clientSocket = INVALID_SOCKET_HANDLE;
+    }
+    g_recvBuffer.clear();
+    g_sendBuffer.clear();
+    if (logprintf) {
+        if (errCode != 0) {
+            logprintf("[PAWN-MOCKER] Node client disconnected (%s: %d)", reason, errCode);
+        } else {
+            logprintf("[PAWN-MOCKER] Node client disconnected (%s)", reason);
+        }
+    }
+}
+
+static void FlushSendBuffer() {
+    while (g_clientSocket != INVALID_SOCKET_HANDLE && !g_sendBuffer.empty()) {
+        int sent = send(g_clientSocket, g_sendBuffer.data(), (int)g_sendBuffer.size(), 0);
+        if (sent > 0) {
+            g_sendBuffer.erase(0, (size_t)sent);
+        } else if (sent == 0) {
+            DisconnectClient("connection closed during send");
+            break;
+        } else {
+            if (IsWouldBlockError()) {
+                // Socket send buffer is full; retry on the next ProcessTick().
+                break;
+            }
+            DisconnectClient("send error", GetLastSocketError());
+            break;
+        }
+    }
+}
+
+static void SendResponse(const json &response) {
+    if (g_clientSocket == INVALID_SOCKET_HANDLE) return;
+    g_sendBuffer.append(response.dump());
+    g_sendBuffer.push_back('\n');
+    FlushSendBuffer();
+}
+
 bool InitListenSocket(int port) {
 #ifdef _WIN32
     WSADATA wsaData;
@@ -37,7 +108,7 @@ bool InitListenSocket(int port) {
 #endif
 
     g_listenSocket = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_listenSocket < 0) {
+    if (g_listenSocket == INVALID_SOCKET_HANDLE) {
         logprintf("[PAWN-MOCKER] failed to create socket connection (socket() error)");
         return false;
     }
@@ -48,19 +119,19 @@ bool InitListenSocket(int port) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
-    addr.sin_port = htons(port);
+    addr.sin_port = htons((unsigned short)port);
 
     if (bind(g_listenSocket, (sockaddr *)&addr, sizeof(addr)) != 0) {
         logprintf("[PAWN-MOCKER] bind to 127.0.0.1:%d failed, port already used", port);
         closesocket(g_listenSocket);
-        g_listenSocket = -1;
+        g_listenSocket = INVALID_SOCKET_HANDLE;
         return false;
     }
 
     if (listen(g_listenSocket, 1) != 0) {
         logprintf("[PAWN-MOCKER] listen() failed at %d", port);
         closesocket(g_listenSocket);
-        g_listenSocket = -1;
+        g_listenSocket = INVALID_SOCKET_HANDLE;
         return false;
     }
 
@@ -70,106 +141,115 @@ bool InitListenSocket(int port) {
 }
 
 void CloseSockets() {
-    if (g_clientSocket != -1) closesocket(g_clientSocket);
-    if (g_listenSocket != -1) closesocket(g_listenSocket);
+    if (g_clientSocket != INVALID_SOCKET_HANDLE) {
+        closesocket(g_clientSocket);
+        g_clientSocket = INVALID_SOCKET_HANDLE;
+    }
+    if (g_listenSocket != INVALID_SOCKET_HANDLE) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET_HANDLE;
+    }
+    g_recvBuffer.clear();
+    g_sendBuffer.clear();
 #ifdef _WIN32
     WSACleanup();
 #endif
 }
 
-void PollSocket() {
+static void AcceptNewConnection() {
+    if (g_listenSocket == INVALID_SOCKET_HANDLE) return;
+
     sockaddr_in clientAddr{};
     socklen_t len = sizeof(clientAddr);
-    int newSock = accept(g_listenSocket, (sockaddr *)&clientAddr, &len);
-    if (newSock >= 0) {
-        SetNonBlocking(newSock);
-        if (g_clientSocket != -1) {
-            closesocket(g_clientSocket);
-            logprintf("[PAWN-MOCKER] new Node client connected, replacing stale connection");
-        } else {
-            logprintf("[PAWN-MOCKER] Node client connected");
-        }
-        g_clientSocket = newSock;
-        g_recvBuffer.clear();
+    SocketHandle newSock = accept(g_listenSocket, (sockaddr *)&clientAddr, &len);
+    if (newSock == INVALID_SOCKET_HANDLE) return;
+
+    SetNonBlocking(newSock);
+    if (g_clientSocket != INVALID_SOCKET_HANDLE) {
+        closesocket(g_clientSocket);
+        logprintf("[PAWN-MOCKER] new Node client connected, replacing stale connection");
+    } else {
+        logprintf("[PAWN-MOCKER] Node client connected");
+    }
+    g_clientSocket = newSock;
+    g_recvBuffer.clear();
+    g_sendBuffer.clear();
+}
+
+static void ProcessLine(const std::string &line) {
+    if (line.empty()) return;
+
+    json response;
+    json cmd;
+    bool cmdParsedOk = true;
+
+    try {
+        cmd = json::parse(line);
+    } catch (const std::exception &e) {
+        cmdParsedOk = false;
+        response["error"] = std::string("JSON parse error: ") + e.what();
     }
 
-    if (g_clientSocket == -1) {
+    if (cmdParsedOk) {
+        try {
+            response = Dispatch(cmd);
+        } catch (const std::exception &e) {
+            response = json::object();
+            response["error"] = std::string("dispatch error: ") + e.what();
+        }
+        if (cmd.contains("id")) {
+            response["id"] = cmd["id"];
+        }
+    }
+
+    SendResponse(response);
+}
+
+void PollSocket() {
+    AcceptNewConnection();
+
+    if (g_clientSocket == INVALID_SOCKET_HANDLE) {
+        return;
+    }
+
+    FlushSendBuffer();
+    if (g_clientSocket == INVALID_SOCKET_HANDLE) {
         return;
     }
 
     char buf[4096];
-    int n = recv(g_clientSocket, buf, sizeof(buf), 0);
-    if (n > 0) {
-        g_recvBuffer.append(buf, n);
+    while (g_clientSocket != INVALID_SOCKET_HANDLE) {
+        int n = recv(g_clientSocket, buf, sizeof(buf), 0);
 
-        if (g_recvBuffer.size() > g_maxRecvBuffer) {
-            logprintf("[PAWN-MOCKER] recv buffer exceeded limit (%zu bytes, limit %zu bytes), buffer cleared",
-                g_recvBuffer.size(), g_maxRecvBuffer);
-            g_recvBuffer.clear();
-            return;
-        }
+        if (n > 0) {
+            g_recvBuffer.append(buf, (size_t)n);
 
-        size_t pos;
-        while ((pos = g_recvBuffer.find('\n')) != std::string::npos) {
-            std::string line = g_recvBuffer.substr(0, pos);
-            g_recvBuffer.erase(0, pos + 1);
-            if (line.empty()) continue;
-
-            json response;
-            json cmd;
-            bool cmdParsedOk = true;
-
-            try {
-                cmd = json::parse(line);
-            } catch (const std::exception &e) {
-                cmdParsedOk = false;
-                response["error"] = std::string("JSON parse error: ") + e.what();
+            if (g_recvBuffer.size() > g_maxRecvBuffer) {
+                logprintf("[PAWN-MOCKER] recv buffer exceeded limit (%zu bytes, limit %zu bytes), buffer cleared",
+                    g_recvBuffer.size(), g_maxRecvBuffer);
+                g_recvBuffer.clear();
+                break;
             }
 
-            if (cmdParsedOk) {
-                try {
-                    response = Dispatch(cmd);
-                } catch (const std::exception &e) {
-                    response = json::object();
-                    response["error"] = std::string("dispatch error: ") + e.what();
+            size_t pos;
+            while (g_clientSocket != INVALID_SOCKET_HANDLE &&
+                   (pos = g_recvBuffer.find('\n')) != std::string::npos) {
+                std::string line = g_recvBuffer.substr(0, pos);
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
                 }
-                if (cmd.contains("id")) {
-                    response["id"] = cmd["id"];
-                }
+                g_recvBuffer.erase(0, pos + 1);
+                ProcessLine(line);
             }
-
-            std::string out = response.dump() + "\n";
-            size_t totalSent = 0;
-            while (totalSent < out.size()) {
-                int sent = send(g_clientSocket, out.c_str() + totalSent, (int)(out.size() - totalSent), 0);
-                if (sent <= 0) {
-                    logprintf("[PAWN-MOCKER] send() failed/partial, %zu bytes not sent", out.size() - totalSent);
-                    break;
-                }
-                totalSent += (size_t)sent;
+        } else if (n == 0) {
+            bool hadBufferedData = !g_recvBuffer.empty();
+            DisconnectClient(hadBufferedData ? "connection closed with unread data" : "connection closed");
+            break;
+        } else {
+            if (!IsWouldBlockError()) {
+                DisconnectClient("forced error", GetLastSocketError());
             }
+            break;
         }
-    } else if (n == 0) {
-        closesocket(g_clientSocket);
-        g_clientSocket = -1;
-        g_recvBuffer.clear();
-        logprintf("[PAWN-MOCKER] Node client disconnected (clean)");
-    } else {
-        #ifdef _WIN32
-        int err = WSAGetLastError();
-        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
-            closesocket(g_clientSocket);
-            g_clientSocket = -1;
-            g_recvBuffer.clear();
-            logprintf("[PAWN-MOCKER] Node client disconnected (forced error: %d)", err);
-        }
-        #else
-        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINPROGRESS) {
-            closesocket(g_clientSocket);
-            g_clientSocket = -1;
-            g_recvBuffer.clear();
-            logprintf("[PAWN-MOCKER] Node client disconnected (forced error: %d)", errno);
-        }
-        #endif
     }
 }

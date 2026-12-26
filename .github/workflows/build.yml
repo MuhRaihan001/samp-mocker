@@ -1,0 +1,62 @@
+name: Build pawn-mocker
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install 32-bit toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-multilib cmake
+
+      - name: Ensure SA-MP SDK is present
+        run: |
+          if [ ! -f sdk/amxplugin.cpp ]; then
+            git clone --depth 1 https://github.com/Zeex/samp-plugin-sdk.git sdk
+          fi
+
+      - name: Configure and build (Linux x86)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pawn-mocker-linux
+          path: build/pawn-mocker.so
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure SA-MP SDK is present
+        shell: pwsh
+        run: |
+          if (!(Test-Path sdk/amxplugin.cpp)) {
+            git clone --depth 1 https://github.com/Zeex/samp-plugin-sdk.git sdk
+          }
+
+      - name: Configure and build (Windows x86)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A Win32
+          cmake --build build --config Release
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pawn-mocker-windows
+          path: build/Release/pawn-mocker.dll

@@ -5,13 +5,33 @@
 #include <vector>
 #include <string>
 
+static AMX *ResolveAmx(const json &cmd, json &outError) {
+    int amxIndex = cmd.value("amxIndex", 0);
+    if (g_amxList.empty()) {
+        outError["error"] = "no AMX loaded yet (is the gamemode running?)";
+        return nullptr;
+    }
+    AMX *amx = GetAmxByIndex(amxIndex);
+    if (!amx) {
+        outError["error"] = "AMX index out of range: " + std::to_string(amxIndex) +
+            " (loaded count: " + std::to_string(g_amxList.size()) + ")";
+        return nullptr;
+    }
+    return amx;
+}
+
+static void ReleaseAllocatedStrings(AMX *amx, const std::vector<cell> &allocatedAddrs) {
+    // Release in reverse order because amx_Release resets amx->hea to the given address.
+    for (auto it = allocatedAddrs.rbegin(); it != allocatedAddrs.rend(); ++it) {
+        amx_Release(amx, *it);
+    }
+}
+
 json HandleInvoke(const json &cmd) {
     json response;
 
-    if (!g_amx) {
-        response["error"] = "no AMX loaded yet (is the gamemode running?)";
-        return response;
-    }
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
 
     std::string name = cmd.value("name", cmd.value("callback", std::string()));
     if (name.empty()) {
@@ -20,7 +40,7 @@ json HandleInvoke(const json &cmd) {
     }
 
     int index;
-    if (amx_FindPublic(g_amx, name.c_str(), &index) != AMX_ERR_NONE) {
+    if (amx_FindPublic(amx, name.c_str(), &index) != AMX_ERR_NONE) {
         response["error"] = "public function not found: " + name +
             " (make sure the function is declared 'public', not just 'stock')";
         return response;
@@ -48,22 +68,22 @@ json HandleInvoke(const json &cmd) {
         if (type == "s") {
             std::string val = (*it).value("value", std::string());
             cell amxAddr;
-            cell *physAddr;
-            int allotErr = amx_Allot(g_amx, (int)val.size() + 1, &amxAddr, &physAddr);
+            cell *physAddr = nullptr;
+            int allotErr = amx_Allot(amx, (int)val.size() + 1, &amxAddr, &physAddr);
             if (allotErr != AMX_ERR_NONE || !physAddr) {
-                for (cell addr : allocatedAddrs) amx_Release(g_amx, addr);
+                ReleaseAllocatedStrings(amx, allocatedAddrs);
                 response["error"] = "amx_Allot failed for string parameter (out of AMX heap?)";
                 return response;
             }
             amx_SetString(physAddr, val.c_str(), 0, 0, val.size() + 1);
-            amx_Push(g_amx, amxAddr);
+            amx_Push(amx, amxAddr);
             allocatedAddrs.push_back(amxAddr);
         } else if (type == "f") {
             float f = (*it).value("value", 0.0f);
-            amx_Push(g_amx, amx_ftoc(f));
+            amx_Push(amx, amx_ftoc(f));
         } else {
             int i = (*it).value("value", 0);
-            amx_Push(g_amx, (cell)i);
+            amx_Push(amx, (cell)i);
         }
     }
 
@@ -72,29 +92,31 @@ json HandleInvoke(const json &cmd) {
     }
 
     cell retval = 0;
-    int err = amx_Exec(g_amx, &retval, index);
+    int err = amx_Exec(amx, &retval, index);
 
-    for (cell addr : allocatedAddrs) {
-        amx_Release(g_amx, addr);
-    }
+    ReleaseAllocatedStrings(amx, allocatedAddrs);
 
     if (err != AMX_ERR_NONE) {
         response["error"] = "amx_Exec failed, error code: " + std::to_string(err);
         return response;
     }
 
+    std::string returnType = cmd.value("returnType", "i");
     response["ok"] = true;
     response["name"] = name;
-    response["return"] = (int)retval;
+    if (returnType == "f") {
+        response["return"] = amx_ctof(retval);
+    } else {
+        response["return"] = (int)retval;
+    }
     return response;
 }
 
 json HandleGetVar(const json &cmd) {
     json response;
-    if (!g_amx) {
-        response["error"] = "no AMX loaded yet";
-        return response;
-    }
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
+
     std::string name = cmd.value("name", std::string());
     if (name.empty()) {
         response["error"] = "field 'name' is empty";
@@ -102,21 +124,19 @@ json HandleGetVar(const json &cmd) {
     }
 
     cell amxAddr;
-    if (amx_FindPubVar(g_amx, name.c_str(), &amxAddr) != AMX_ERR_NONE) {
+    if (amx_FindPubVar(amx, name.c_str(), &amxAddr) != AMX_ERR_NONE) {
         response["error"] = "pubvar not found: " + name;
         return response;
     }
 
-    cell *physAddr;
-    amx_GetAddr(g_amx, amxAddr, &physAddr);
+    cell *physAddr = nullptr;
+    amx_GetAddr(amx, amxAddr, &physAddr);
     if (!physAddr) {
         response["error"] = "amx_GetAddr failed for pubvar: " + name;
         return response;
     }
 
     std::string type = cmd.value("type", "i");
-    response["ok"] = true;
-    response["name"] = name;
     if (type == "f") {
         response["value"] = amx_ctof(*physAddr);
     } else if (type == "s") {
@@ -135,15 +155,17 @@ json HandleGetVar(const json &cmd) {
     } else {
         response["value"] = (long long)*physAddr;
     }
+
+    response["ok"] = true;
+    response["name"] = name;
     return response;
 }
 
 json HandleSetVar(const json &cmd) {
     json response;
-    if (!g_amx) {
-        response["error"] = "no AMX loaded yet";
-        return response;
-    }
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
+
     std::string name = cmd.value("name", std::string());
     if (name.empty()) {
         response["error"] = "field 'name' is empty";
@@ -151,13 +173,13 @@ json HandleSetVar(const json &cmd) {
     }
 
     cell amxAddr;
-    if (amx_FindPubVar(g_amx, name.c_str(), &amxAddr) != AMX_ERR_NONE) {
+    if (amx_FindPubVar(amx, name.c_str(), &amxAddr) != AMX_ERR_NONE) {
         response["error"] = "pubvar not found: " + name;
         return response;
     }
 
-    cell *physAddr;
-    amx_GetAddr(g_amx, amxAddr, &physAddr);
+    cell *physAddr = nullptr;
+    amx_GetAddr(amx, amxAddr, &physAddr);
     if (!physAddr) {
         response["error"] = "amx_GetAddr failed for pubvar: " + name;
         return response;
@@ -167,6 +189,14 @@ json HandleSetVar(const json &cmd) {
     if (type == "f") {
         float f = cmd.value("value", 0.0f);
         *physAddr = amx_ftoc(f);
+    } else if (type == "s") {
+        std::string val = cmd.value("value", std::string());
+        size_t writeLimit = val.size() + 1;
+        int maxLen = cmd.value("maxLen", 0);
+        if (maxLen > 0 && (size_t)maxLen < writeLimit) {
+            writeLimit = (size_t)maxLen;
+        }
+        amx_SetString(physAddr, val.c_str(), 0, 0, writeLimit);
     } else {
         int i = cmd.value("value", 0);
         *physAddr = (cell)i;
@@ -186,9 +216,9 @@ static bool ParseMockName(const json &cmd, std::string &outName, json &outError)
     return true;
 }
 
-// No-op if the slot is already active, so the stored originalAddress is not overwritten.
+// No-op if the trampoline is already installed, so the stored originalAddress is not overwritten.
 static bool SetupTrampoline(AMX *amx, int nativeIdx, int slotIdx, MockSlot &slot) {
-    if (slot.active) return true;
+    if (slot.installed) return true;
 
     ucell originalAddr;
     std::string unused;
@@ -197,18 +227,55 @@ static bool SetupTrampoline(AMX *amx, int nativeIdx, int slotIdx, MockSlot &slot
     }
     slot.originalAddress = originalAddr;
     SetNativeAddress(amx, nativeIdx, (ucell)g_trampolines[slotIdx]);
+    slot.installed = true;
     return true;
+}
+
+static MockStep ParseMockStep(const json &obj) {
+    MockStep step;
+    if (obj.is_number_float()) {
+        step.hasReturnOverride = true;
+        float f = obj.get<float>();
+        step.returnOverride = amx_ftoc(f);
+        return step;
+    }
+    if (obj.is_number_integer()) {
+        step.hasReturnOverride = true;
+        step.returnOverride = (cell)obj.get<int>();
+        return step;
+    }
+    if (!obj.is_object()) {
+        return step;
+    }
+
+    if (obj.contains("returnValue") && !obj["returnValue"].is_null()) {
+        step.hasReturnOverride = true;
+        std::string returnType = obj.value("returnType", "i");
+        if (returnType == "f") {
+            float f = obj.value("returnValue", 0.0f);
+            step.returnOverride = amx_ftoc(f);
+        } else {
+            step.returnOverride = (cell)obj.value("returnValue", 0);
+        }
+    }
+
+    if (obj.contains("writes") && obj["writes"].is_array()) {
+        step.writes = obj["writes"].get<std::vector<json>>();
+    }
+    return step;
 }
 
 static void ApplyMockConfig(const json &cmd, MockSlot &slot) {
     slot.callLog.clear();
+    slot.defaultStep = ParseMockStep(cmd);
 
-    slot.hasReturnOverride = cmd.contains("returnValue");
-    slot.returnOverride = (cell)cmd.value("returnValue", 0);
-
-    slot.writes = (cmd.contains("writes") && cmd["writes"].is_array())
-        ? cmd["writes"].get<std::vector<json>>()
-        : std::vector<json>{};
+    slot.sequence.clear();
+    slot.sequenceIndex = 0;
+    if (cmd.contains("sequence") && cmd["sequence"].is_array()) {
+        for (const auto &item : cmd["sequence"]) {
+            slot.sequence.push_back(ParseMockStep(item));
+        }
+    }
 
     slot.paramTypes = (cmd.contains("paramTypes") && cmd["paramTypes"].is_array())
         ? cmd["paramTypes"].get<std::vector<std::string>>()
@@ -217,30 +284,28 @@ static void ApplyMockConfig(const json &cmd, MockSlot &slot) {
 
 json HandleMockNative(const json &cmd) {
     json response;
-    if (!g_amx) {
-        response["error"] = "no AMX loaded yet";
-        return response;
-    }
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
 
     std::string name;
     if (!ParseMockName(cmd, name, response)) {
         return response;
     }
 
-    int nativeIdx = FindNativeIndexByName(g_amx, name);
+    int nativeIdx = FindNativeIndexByName(amx, name);
     if (nativeIdx < 0) {
         response["error"] = "native not found: " + name;
         return response;
     }
 
-    int slotIdx = AllocMockSlot(name);
+    int slotIdx = AllocMockSlot(amx, name);
     if (slotIdx < 0) {
         response["error"] = "mock slots full (max " + std::to_string(MAX_MOCKED_NATIVES) + ")";
         return response;
     }
 
     MockSlot &slot = g_mockSlots[slotIdx];
-    if (!SetupTrampoline(g_amx, nativeIdx, slotIdx, slot)) {
+    if (!SetupTrampoline(amx, nativeIdx, slotIdx, slot)) {
         response["error"] = "failed to read original native info: " + name;
         return response;
     }
@@ -253,22 +318,69 @@ json HandleMockNative(const json &cmd) {
     response["mocked"] = true;
     return response;
 }
-json HandleUnmockNative(const json &cmd) {
+
+json HandleSpyNative(const json &cmd) {
     json response;
-    std::string name = cmd.value("name", std::string());
-    auto it = g_nameToSlot.find(name);
-    if (it == g_nameToSlot.end()) {
-        response["error"] = "this native is not currently mocked: " + name;
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
+
+    std::string name;
+    if (!ParseMockName(cmd, name, response)) {
         return response;
     }
 
-    MockSlot &slot = g_mockSlots[it->second];
-    if (g_amx) {
-        int idx = FindNativeIndexByName(g_amx, name);
-        if (idx >= 0) SetNativeAddress(g_amx, idx, slot.originalAddress);
+    int nativeIdx = FindNativeIndexByName(amx, name);
+    if (nativeIdx < 0) {
+        response["error"] = "native not found: " + name;
+        return response;
     }
-    slot = MockSlot{};
-    g_nameToSlot.erase(it);
+
+    int slotIdx = AllocMockSlot(amx, name);
+    if (slotIdx < 0) {
+        response["error"] = "mock slots full (max " + std::to_string(MAX_MOCKED_NATIVES) + ")";
+        return response;
+    }
+
+    MockSlot &slot = g_mockSlots[slotIdx];
+    if (!SetupTrampoline(amx, nativeIdx, slotIdx, slot)) {
+        response["error"] = "failed to read original native info: " + name;
+        return response;
+    }
+
+    slot.active = false;
+    slot.callLog.clear();
+    slot.defaultStep = MockStep{};
+    slot.sequence.clear();
+    slot.sequenceIndex = 0;
+    slot.paramTypes = (cmd.contains("paramTypes") && cmd["paramTypes"].is_array())
+        ? cmd["paramTypes"].get<std::vector<std::string>>()
+        : std::vector<std::string>{};
+
+    response["ok"] = true;
+    response["name"] = name;
+    response["spied"] = true;
+    response["mocked"] = false;
+    return response;
+}
+
+json HandleUnmockNative(const json &cmd) {
+    json response;
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
+
+    std::string name = cmd.value("name", std::string());
+    int slotIdx = FindMockSlot(amx, name);
+    if (slotIdx < 0) {
+        response["error"] = "this native is not currently mocked or spied: " + name;
+        return response;
+    }
+
+    MockSlot &slot = g_mockSlots[slotIdx];
+    if (slot.installed) {
+        int idx = FindNativeIndexByName(amx, name);
+        if (idx >= 0) SetNativeAddress(amx, idx, slot.originalAddress);
+    }
+    FreeMockSlot(slotIdx);
 
     response["ok"] = true;
     response["name"] = name;
@@ -278,24 +390,70 @@ json HandleUnmockNative(const json &cmd) {
 
 json HandleGetNativeCalls(const json &cmd) {
     json response;
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
+
     std::string name = cmd.value("name", std::string());
-    auto it = g_nameToSlot.find(name);
-    if (it == g_nameToSlot.end()) {
-        response["error"] = "this native is not currently mocked: " + name;
+    int slotIdx = FindMockSlot(amx, name);
+    if (slotIdx < 0) {
+        response["error"] = "this native is not currently mocked or spied: " + name;
         return response;
     }
-    MockSlot &slot = g_mockSlots[it->second];
+
+    MockSlot &slot = g_mockSlots[slotIdx];
     response["ok"] = true;
     response["name"] = name;
     response["callCount"] = (int)slot.callLog.size();
-    response["calls"] = slot.callLog; // each element: array of raw cell (int) arguments
+    response["calls"] = slot.callLog;
+    return response;
+}
+
+json HandleClearNativeCalls(const json &cmd) {
+    json response;
+    AMX *amx = ResolveAmx(cmd, response);
+    if (!amx) return response;
+
+    std::string name = cmd.value("name", std::string());
+    int slotIdx = FindMockSlot(amx, name);
+    if (slotIdx < 0) {
+        response["error"] = "this native is not currently mocked or spied: " + name;
+        return response;
+    }
+
+    g_mockSlots[slotIdx].callLog.clear();
+    response["ok"] = true;
+    response["name"] = name;
     return response;
 }
 
 json HandleResetMocks(const json &cmd) {
     json response;
-    ResetAllMocks(g_amx);
+    if (cmd.contains("amxIndex")) {
+        AMX *amx = ResolveAmx(cmd, response);
+        if (!amx) return response;
+        ResetAllMocks(amx);
+    } else {
+        ResetAllMocks(nullptr);
+    }
     response["ok"] = true;
+    return response;
+}
+
+json HandleListAmx(const json &cmd) {
+    (void)cmd;
+    json response;
+    json list = json::array();
+    for (size_t i = 0; i < g_amxList.size(); i++) {
+        AMX *amx = g_amxList[i];
+        json entry;
+        entry["index"] = (int)i;
+        entry["natives"] = GetNativeCount(amx);
+        entry["isDefault"] = (i == 0);
+        list.push_back(entry);
+    }
+    response["ok"] = true;
+    response["count"] = (int)g_amxList.size();
+    response["amx"] = list;
     return response;
 }
 
@@ -319,6 +477,7 @@ json HandleSetConfig(const json &cmd) {
 }
 
 json HandleGetConfig(const json &cmd) {
+    (void)cmd;
     json response;
     response["ok"] = true;
     response["maxRecvBuffer"] = (long long)g_maxRecvBuffer;
@@ -336,9 +495,12 @@ json Dispatch(const json &cmd) {
     if (action == "getvar")             return HandleGetVar(cmd);
     if (action == "setvar")             return HandleSetVar(cmd);
     if (action == "mocknative")         return HandleMockNative(cmd);
+    if (action == "spynative")          return HandleSpyNative(cmd);
     if (action == "unmocknative")       return HandleUnmockNative(cmd);
     if (action == "getnativecalls")     return HandleGetNativeCalls(cmd);
+    if (action == "clearnativecalls")   return HandleClearNativeCalls(cmd);
     if (action == "resetmocks")         return HandleResetMocks(cmd);
+    if (action == "listamx")            return HandleListAmx(cmd);
     if (action == "setconfig")          return HandleSetConfig(cmd);
     if (action == "getconfig")          return HandleGetConfig(cmd);
     if (action == "ping") {
