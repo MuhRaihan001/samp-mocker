@@ -5,18 +5,30 @@
 #include <vector>
 #include <string>
 
-enum class PreparedParamKind {
-    Int,
-    Float,
-    String
-};
+static constexpr int MAX_PAWN_PARAM_INDEX = 256;
 
 struct PreparedParam {
-    PreparedParamKind kind = PreparedParamKind::Int;
-    cell              cellValue = 0;
-    std::string       strValue;
-    cell              amxAddr = 0;
+    MockValueType kind = MockValueType::Int;
+    cell          cellValue = 0;
+    std::string   strValue;
+    cell          amxAddr = 0;
 };
+
+static bool ParseValueType(const std::string &str, MockValueType &outType) {
+    if (str == "i") {
+        outType = MockValueType::Int;
+        return true;
+    }
+    if (str == "f") {
+        outType = MockValueType::Float;
+        return true;
+    }
+    if (str == "s") {
+        outType = MockValueType::String;
+        return true;
+    }
+    return false;
+}
 
 static void ReleaseAllocatedStrings(AMX *amx, const std::vector<cell> &allocatedAddrs) {
     // Release in reverse order because amx_Release resets amx->hea to the given address.
@@ -82,13 +94,20 @@ json HandleInvoke(const json &cmd) {
             return response;
         }
 
-        std::string type = "i";
+        std::string typeStr = "i";
         if (p.contains("type")) {
             if (!p["type"].is_string()) {
                 response["error"] = "params[" + std::to_string(idx) + "].type must be a string ('i', 'f', or 's')";
                 return response;
             }
-            type = p["type"].get<std::string>();
+            typeStr = p["type"].get<std::string>();
+        }
+
+        MockValueType kind;
+        if (!ParseValueType(typeStr, kind)) {
+            response["error"] = "params[" + std::to_string(idx) + "].type is invalid: " + typeStr +
+                " (expected 'i', 'f', or 's')";
+            return response;
         }
 
         if (!p.contains("value")) {
@@ -98,32 +117,26 @@ json HandleInvoke(const json &cmd) {
 
         const auto &val = p["value"];
         PreparedParam item;
-        if (type == "s") {
+        item.kind = kind;
+        if (kind == MockValueType::String) {
             if (!val.is_string()) {
                 response["error"] = "params[" + std::to_string(idx) + "].value must be a string for type 's'";
                 return response;
             }
-            item.kind = PreparedParamKind::String;
             item.strValue = val.get<std::string>();
-        } else if (type == "f") {
+        } else if (kind == MockValueType::Float) {
             if (!val.is_number()) {
                 response["error"] = "params[" + std::to_string(idx) + "].value must be a number for type 'f'";
                 return response;
             }
             float f = val.get<float>();
-            item.kind = PreparedParamKind::Float;
             item.cellValue = amx_ftoc(f);
-        } else if (type == "i") {
+        } else {
             if (!val.is_number_integer()) {
                 response["error"] = "params[" + std::to_string(idx) + "].value must be an integer for type 'i'";
                 return response;
             }
-            item.kind = PreparedParamKind::Int;
             item.cellValue = (cell)val.get<long long>();
-        } else {
-            response["error"] = "params[" + std::to_string(idx) + "].type is invalid: " + type +
-                " (expected 'i', 'f', or 's')";
-            return response;
         }
 
         prepared.push_back(std::move(item));
@@ -132,7 +145,7 @@ json HandleInvoke(const json &cmd) {
     // Phase 2: Allocate ALL string buffers before pushing anything onto the AMX stack.
     std::vector<cell> allocatedAddrs;
     for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
-        if (it->kind == PreparedParamKind::String) {
+        if (it->kind == MockValueType::String) {
             cell amxAddr = 0;
             cell *physAddr = nullptr;
             int allotErr = amx_Allot(g_amx, (int)it->strValue.size() + 1, &amxAddr, &physAddr);
@@ -152,7 +165,7 @@ json HandleInvoke(const json &cmd) {
     const int savedParamCount = g_amx->paramcount;
 
     for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
-        cell toPush = (it->kind == PreparedParamKind::String) ? it->amxAddr : it->cellValue;
+        cell toPush = (it->kind == MockValueType::String) ? it->amxAddr : it->cellValue;
         int pushErr = amx_Push(g_amx, toPush);
         if (pushErr != AMX_ERR_NONE) {
             g_amx->stk = savedStk;
@@ -301,6 +314,152 @@ static bool SetupTrampoline(AMX *amx, int nativeIdx, int slotIdx, MockSlot &slot
     return true;
 }
 
+static bool ParseWritesConfig(const json &writesJson, std::vector<MockWrite> &outWrites, json &outError) {
+    if (!writesJson.is_array()) {
+        outError["error"] = "field 'writes' must be an array";
+        return false;
+    }
+
+    outWrites.reserve(writesJson.size());
+    for (size_t i = 0; i < writesJson.size(); i++) {
+        const auto &w = writesJson[i];
+        const std::string prefix = "writes[" + std::to_string(i) + "]";
+
+        if (!w.is_object()) {
+            outError["error"] = prefix + " must be an object";
+            return false;
+        }
+
+        if (!w.contains("param") || !w["param"].is_number_integer()) {
+            outError["error"] = prefix + ".param must be an integer >= 1";
+            return false;
+        }
+        long long paramIdx = w["param"].get<long long>();
+        if (paramIdx < 1 || paramIdx > MAX_PAWN_PARAM_INDEX) {
+            outError["error"] = prefix + ".param out of range (1-" +
+                std::to_string(MAX_PAWN_PARAM_INDEX) + ")";
+            return false;
+        }
+
+        std::string typeStr = "i";
+        if (w.contains("type")) {
+            if (!w["type"].is_string()) {
+                outError["error"] = prefix + ".type must be a string ('i', 'f', or 's')";
+                return false;
+            }
+            typeStr = w["type"].get<std::string>();
+        }
+
+        MockValueType valueType;
+        if (!ParseValueType(typeStr, valueType)) {
+            outError["error"] = prefix + ".type is invalid: " + typeStr +
+                " (expected 'i', 'f', or 's')";
+            return false;
+        }
+
+        if (!w.contains("value")) {
+            outError["error"] = prefix + " is missing required field 'value'";
+            return false;
+        }
+
+        MockWrite parsed;
+        parsed.paramIndex = (int)paramIdx;
+        parsed.type = valueType;
+
+        const auto &val = w["value"];
+        if (valueType == MockValueType::String) {
+            if (!val.is_string()) {
+                outError["error"] = prefix + ".value must be a string for type 's'";
+                return false;
+            }
+            parsed.strValue = val.get<std::string>();
+        } else if (valueType == MockValueType::Float) {
+            if (!val.is_number()) {
+                outError["error"] = prefix + ".value must be a number for type 'f'";
+                return false;
+            }
+            float f = val.get<float>();
+            parsed.cellValue = amx_ftoc(f);
+        } else {
+            if (!val.is_number_integer()) {
+                outError["error"] = prefix + ".value must be an integer for type 'i'";
+                return false;
+            }
+            parsed.cellValue = (cell)val.get<long long>();
+        }
+
+        if (w.contains("maxLen") && !w["maxLen"].is_null()) {
+            if (valueType != MockValueType::String) {
+                outError["error"] = prefix + ".maxLen is only valid for type 's'";
+                return false;
+            }
+            if (!w["maxLen"].is_number_integer()) {
+                outError["error"] = prefix + ".maxLen must be a positive integer";
+                return false;
+            }
+            long long maxLen = w["maxLen"].get<long long>();
+            if (maxLen <= 0) {
+                outError["error"] = prefix + ".maxLen must be > 0";
+                return false;
+            }
+            parsed.maxLen = (int)maxLen;
+        }
+
+        if (w.contains("sizeParam") && !w["sizeParam"].is_null()) {
+            if (valueType != MockValueType::String) {
+                outError["error"] = prefix + ".sizeParam is only valid for type 's'";
+                return false;
+            }
+            if (!w["sizeParam"].is_number_integer()) {
+                outError["error"] = prefix + ".sizeParam must be an integer >= 1";
+                return false;
+            }
+            long long sizeParam = w["sizeParam"].get<long long>();
+            if (sizeParam < 1 || sizeParam > MAX_PAWN_PARAM_INDEX) {
+                outError["error"] = prefix + ".sizeParam out of range (1-" +
+                    std::to_string(MAX_PAWN_PARAM_INDEX) + ")";
+                return false;
+            }
+            if ((int)sizeParam == parsed.paramIndex) {
+                outError["error"] = prefix + ".sizeParam cannot equal param";
+                return false;
+            }
+            parsed.sizeParam = (int)sizeParam;
+        }
+
+        outWrites.push_back(std::move(parsed));
+    }
+
+    return true;
+}
+
+static bool ParseParamTypesConfig(const json &paramTypesJson, std::vector<MockValueType> &outTypes, json &outError) {
+    if (!paramTypesJson.is_array()) {
+        outError["error"] = "field 'paramTypes' must be an array of 'i', 'f', or 's'";
+        return false;
+    }
+
+    outTypes.reserve(paramTypesJson.size());
+    for (size_t i = 0; i < paramTypesJson.size(); i++) {
+        const auto &item = paramTypesJson[i];
+        if (!item.is_string()) {
+            outError["error"] = "paramTypes[" + std::to_string(i) + "] must be a string ('i', 'f', or 's')";
+            return false;
+        }
+        MockValueType parsed;
+        std::string s = item.get<std::string>();
+        if (!ParseValueType(s, parsed)) {
+            outError["error"] = "paramTypes[" + std::to_string(i) + "] is invalid: " + s +
+                " (expected 'i', 'f', or 's')";
+            return false;
+        }
+        outTypes.push_back(parsed);
+    }
+
+    return true;
+}
+
+// Validates ALL fields into local temporaries before mutating `slot`.
 static bool ApplyMockConfig(const json &cmd, MockSlot &slot, json &outError) {
     std::string returnType = "i";
     if (cmd.contains("returnType") && !cmd["returnType"].is_null()) {
@@ -335,18 +494,41 @@ static bool ApplyMockConfig(const json &cmd, MockSlot &slot, json &outError) {
         }
     }
 
-    slot.callLog.clear();
+    size_t callLogCapacity = g_maxCallLog;
+    if (cmd.contains("maxCallLog") && !cmd["maxCallLog"].is_null()) {
+        if (!cmd["maxCallLog"].is_number_integer()) {
+            outError["error"] = "field 'maxCallLog' must be an integer >= 0";
+            return false;
+        }
+        long long rawCap = cmd["maxCallLog"].get<long long>();
+        if (rawCap < 0) {
+            outError["error"] = "field 'maxCallLog' must be >= 0";
+            return false;
+        }
+        callLogCapacity = (size_t)rawCap;
+    }
+
+    std::vector<MockWrite> parsedWrites;
+    if (cmd.contains("writes") && !cmd["writes"].is_null()) {
+        if (!ParseWritesConfig(cmd["writes"], parsedWrites, outError)) {
+            return false;
+        }
+    }
+
+    std::vector<MockValueType> parsedParamTypes;
+    if (cmd.contains("paramTypes") && !cmd["paramTypes"].is_null()) {
+        if (!ParseParamTypesConfig(cmd["paramTypes"], parsedParamTypes, outError)) {
+            return false;
+        }
+    }
+
+    // All validation passed — commit atomically to the slot.
+    ClearSlotCallLog(slot);
+    slot.callLogCapacity = callLogCapacity;
     slot.hasReturnOverride = hasReturnOverride;
     slot.returnOverride = returnOverride;
-
-    slot.writes = (cmd.contains("writes") && cmd["writes"].is_array())
-        ? cmd["writes"].get<std::vector<json>>()
-        : std::vector<json>{};
-
-    slot.paramTypes = (cmd.contains("paramTypes") && cmd["paramTypes"].is_array())
-        ? cmd["paramTypes"].get<std::vector<std::string>>()
-        : std::vector<std::string>{};
-
+    slot.writes = std::move(parsedWrites);
+    slot.paramTypes = std::move(parsedParamTypes);
     return true;
 }
 
@@ -435,10 +617,17 @@ json HandleGetNativeCalls(const json &cmd) {
     }
 
     MockSlot &slot = g_mockSlots[it->second];
+    json calls = GetOrderedCallLog(slot);
+    size_t dropped = (slot.totalCallCount > slot.callLog.size())
+        ? (slot.totalCallCount - slot.callLog.size())
+        : 0;
+
     response["ok"] = true;
     response["name"] = name;
-    response["callCount"] = (int)slot.callLog.size();
-    response["calls"] = slot.callLog;
+    response["callCount"] = (long long)slot.totalCallCount;
+    response["droppedCalls"] = (long long)dropped;
+    response["maxCallLog"] = (long long)slot.callLogCapacity;
+    response["calls"] = std::move(calls);
     return response;
 }
 
@@ -451,7 +640,7 @@ json HandleClearNativeCalls(const json &cmd) {
         return response;
     }
 
-    g_mockSlots[it->second].callLog.clear();
+    ClearSlotCallLog(g_mockSlots[it->second]);
     response["ok"] = true;
     response["name"] = name;
     return response;

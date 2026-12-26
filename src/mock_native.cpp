@@ -6,42 +6,81 @@
 MockSlot g_mockSlots[MAX_MOCKED_NATIVES];
 std::unordered_map<std::string, int> g_nameToSlot;
 
-static void ApplyWrites(AMX *amx, cell *params, int argc, const std::vector<json> &writes) {
-    for (const auto &w : writes) {
-        if (!w.is_object()) continue;
+static void RecordCall(MockSlot &slot, json &&args) {
+    slot.totalCallCount++;
+    if (slot.callLogCapacity == 0) {
+        return;
+    }
 
-        int paramIndex = w.value("param", 0);
-        if (paramIndex < 1 || paramIndex > argc) continue;
+    if (slot.callLog.size() < slot.callLogCapacity) {
+        slot.callLog.push_back(std::move(args));
+    } else {
+        slot.callLog[slot.callLogHead] = std::move(args);
+        slot.callLogHead = (slot.callLogHead + 1) % slot.callLogCapacity;
+    }
+}
+
+void ClearSlotCallLog(MockSlot &slot) {
+    slot.callLog.clear();
+    slot.callLogHead = 0;
+    slot.totalCallCount = 0;
+}
+
+json GetOrderedCallLog(const MockSlot &slot) {
+    json out = json::array();
+    if (slot.callLog.empty()) {
+        return out;
+    }
+
+    if (slot.callLog.size() < slot.callLogCapacity || slot.callLogHead == 0) {
+        for (const auto &entry : slot.callLog) {
+            out.push_back(entry);
+        }
+        return out;
+    }
+
+    for (size_t i = slot.callLogHead; i < slot.callLog.size(); i++) {
+        out.push_back(slot.callLog[i]);
+    }
+    for (size_t i = 0; i < slot.callLogHead; i++) {
+        out.push_back(slot.callLog[i]);
+    }
+    return out;
+}
+
+static void ApplyWrites(AMX *amx, cell *params, int argc, const std::vector<MockWrite> &writes) {
+    for (const auto &w : writes) {
+        if (w.paramIndex < 1 || w.paramIndex > argc) continue;
 
         cell *physAddr = nullptr;
-        amx_GetAddr(amx, params[paramIndex], &physAddr);
-        if (!physAddr) continue;
+        if (amx_GetAddr(amx, params[w.paramIndex], &physAddr) != AMX_ERR_NONE || !physAddr) {
+            continue;
+        }
 
-        std::string type = w.value("type", "i");
-        if (type == "s") {
-            std::string val = w.value("value", std::string());
-            size_t writeLimit = val.size() + 1;
+        switch (w.type) {
+            case MockValueType::String: {
+                size_t writeLimit = w.strValue.size() + 1;
 
-            int maxLen = w.value("maxLen", 0);
-            if (maxLen > 0 && (size_t)maxLen < writeLimit) {
-                writeLimit = (size_t)maxLen;
-            }
-
-            int sizeParam = w.value("sizeParam", 0);
-            if (sizeParam >= 1 && sizeParam <= argc) {
-                int paramLen = (int)params[sizeParam];
-                if (paramLen > 0 && (size_t)paramLen < writeLimit) {
-                    writeLimit = (size_t)paramLen;
+                if (w.maxLen > 0 && (size_t)w.maxLen < writeLimit) {
+                    writeLimit = (size_t)w.maxLen;
                 }
-            }
 
-            amx_SetString(physAddr, val.c_str(), 0, 0, writeLimit);
-        } else if (type == "f") {
-            float f = w.value("value", 0.0f);
-            *physAddr = amx_ftoc(f);
-        } else {
-            int i = w.value("value", 0);
-            *physAddr = (cell)i;
+                if (w.sizeParam > 0) {
+                    if (w.sizeParam > argc) continue;
+                    int paramLen = (int)params[w.sizeParam];
+                    if (paramLen <= 0) continue;
+                    if ((size_t)paramLen < writeLimit) {
+                        writeLimit = (size_t)paramLen;
+                    }
+                }
+
+                amx_SetString(physAddr, w.strValue.c_str(), 0, 0, writeLimit);
+                break;
+            }
+            case MockValueType::Float:
+            case MockValueType::Int:
+                *physAddr = w.cellValue;
+                break;
         }
     }
 }
@@ -54,9 +93,11 @@ static cell AMX_NATIVE_CALL MockTrampoline(AMX *amx, cell *params) {
     int argc = (int)(params[0] / sizeof(cell));
     json args = json::array();
     for (int i = 1; i <= argc; i++) {
-        std::string type = (i - 1 < (int)slot.paramTypes.size()) ? slot.paramTypes[i - 1] : "i";
+        MockValueType type = ((size_t)(i - 1) < slot.paramTypes.size())
+            ? slot.paramTypes[(size_t)(i - 1)]
+            : MockValueType::Int;
 
-        if (type == "s") {
+        if (type == MockValueType::String) {
             cell *physAddr = nullptr;
             amx_GetAddr(amx, params[i], &physAddr);
             if (physAddr) {
@@ -70,18 +111,19 @@ static cell AMX_NATIVE_CALL MockTrampoline(AMX *amx, cell *params) {
             } else {
                 args.push_back(nullptr);
             }
-        } else if (type == "f") {
+        } else if (type == MockValueType::Float) {
             args.push_back(amx_ctof(params[i]));
         } else {
             args.push_back((long long)params[i]);
         }
     }
-    slot.callLog.push_back(args);
 
     if (logprintf) {
         logprintf("[PAWN-MOCKER] native called: %s(%s) [mocked]",
             slot.name.c_str(), SafeDumpJson(args).c_str());
     }
+
+    RecordCall(slot, std::move(args));
 
     ApplyWrites(amx, params, argc, slot.writes);
     return slot.hasReturnOverride ? slot.returnOverride : 0;

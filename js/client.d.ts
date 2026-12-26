@@ -34,6 +34,8 @@ export interface MockNativeOptions {
   returnValue?: number;
   returnType?: ReturnType;
   writes?: NativeWriteSpec[];
+  /** Maximum number of call log entries retained in the ring buffer (0 disables logging) */
+  maxCallLog?: number;
   /** Types of parameters for decoding call logs (index 0 = first param) */
   paramTypes?: ParamType[];
 }

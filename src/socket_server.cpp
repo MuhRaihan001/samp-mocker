@@ -102,7 +102,13 @@ static void FlushSendBuffer() {
 
 static void SendResponse(const json &response) {
     if (g_clientSocket == INVALID_SOCKET_HANDLE) return;
+
     std::string serialized = response.dump(-1, ' ', false, json::error_handler_t::replace);
+    if (g_sendBuffer.size() + serialized.size() + 1 > MAX_SEND_BUFFER) {
+        DisconnectClient("send buffer limit exceeded");
+        return;
+    }
+
     g_sendBuffer.append(serialized);
     g_sendBuffer.push_back('\n');
     FlushSendBuffer();
@@ -116,7 +122,9 @@ bool InitListenSocket(int port) {
 
     g_listenSocket = socket(AF_INET, SOCK_STREAM, 0);
     if (g_listenSocket == INVALID_SOCKET_HANDLE) {
-        logprintf("[PAWN-MOCKER] failed to create socket connection (socket() error)");
+        if (logprintf) {
+            logprintf("[PAWN-MOCKER] failed to create socket connection (socket() error)");
+        }
         return false;
     }
 
@@ -129,14 +137,18 @@ bool InitListenSocket(int port) {
     addr.sin_port = htons((unsigned short)port);
 
     if (bind(g_listenSocket, (sockaddr *)&addr, sizeof(addr)) != 0) {
-        logprintf("[PAWN-MOCKER] bind to 127.0.0.1:%d failed, port already used", port);
+        if (logprintf) {
+            logprintf("[PAWN-MOCKER] bind to 127.0.0.1:%d failed, port already used", port);
+        }
         closesocket(g_listenSocket);
         g_listenSocket = INVALID_SOCKET_HANDLE;
         return false;
     }
 
     if (listen(g_listenSocket, 1) != 0) {
-        logprintf("[PAWN-MOCKER] listen() failed at %d", port);
+        if (logprintf) {
+            logprintf("[PAWN-MOCKER] listen() failed at %d", port);
+        }
         closesocket(g_listenSocket);
         g_listenSocket = INVALID_SOCKET_HANDLE;
         return false;
@@ -174,8 +186,10 @@ static void AcceptNewConnection() {
     SetNonBlocking(newSock);
     if (g_clientSocket != INVALID_SOCKET_HANDLE) {
         closesocket(g_clientSocket);
-        logprintf("[PAWN-MOCKER] new Node client connected, replacing stale connection");
-    } else {
+        if (logprintf) {
+            logprintf("[PAWN-MOCKER] new Node client connected, replacing stale connection");
+        }
+    } else if (logprintf) {
         logprintf("[PAWN-MOCKER] Node client connected");
     }
     g_clientSocket = newSock;
@@ -212,6 +226,26 @@ static void ProcessLine(const std::string &line) {
     SendResponse(response);
 }
 
+static size_t DrainBufferedLines(size_t budget) {
+    size_t processed = 0;
+    size_t pos = 0;
+
+    while (g_clientSocket != INVALID_SOCKET_HANDLE &&
+           processed < budget &&
+           (pos = g_recvBuffer.find('\n')) != std::string::npos) {
+        std::string line = g_recvBuffer.substr(0, pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        g_recvBuffer.erase(0, pos + 1);
+        if (!line.empty()) {
+            ProcessLine(line);
+            processed++;
+        }
+    }
+    return processed;
+}
+
 void PollSocket() {
     AcceptNewConnection();
 
@@ -224,30 +258,21 @@ void PollSocket() {
         return;
     }
 
+    const size_t maxRequests = (g_maxRequestsPerTick > 0) ? g_maxRequestsPerTick : 1;
+    size_t processed = DrainBufferedLines(maxRequests);
+
     char buf[4096];
-    while (g_clientSocket != INVALID_SOCKET_HANDLE) {
+    while (g_clientSocket != INVALID_SOCKET_HANDLE && processed < maxRequests) {
         int n = recv(g_clientSocket, buf, sizeof(buf), 0);
 
         if (n > 0) {
-            g_recvBuffer.append(buf, (size_t)n);
-
-            if (g_recvBuffer.size() > MAX_RECV_BUFFER) {
-                logprintf("[PAWN-MOCKER] recv buffer exceeded limit (%zu bytes, limit %zu bytes), buffer cleared",
-                    g_recvBuffer.size(), MAX_RECV_BUFFER);
-                g_recvBuffer.clear();
+            if (g_recvBuffer.size() + (size_t)n > MAX_RECV_BUFFER) {
+                DisconnectClient("recv buffer limit exceeded");
                 break;
             }
+            g_recvBuffer.append(buf, (size_t)n);
 
-            size_t pos;
-            while (g_clientSocket != INVALID_SOCKET_HANDLE &&
-                   (pos = g_recvBuffer.find('\n')) != std::string::npos) {
-                std::string line = g_recvBuffer.substr(0, pos);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                g_recvBuffer.erase(0, pos + 1);
-                ProcessLine(line);
-            }
+            processed += DrainBufferedLines(maxRequests - processed);
         } else if (n == 0) {
             bool hadBufferedData = !g_recvBuffer.empty();
             DisconnectClient(hadBufferedData ? "connection closed with unread data" : "connection closed");
@@ -259,4 +284,6 @@ void PollSocket() {
             break;
         }
     }
+
+    FlushSendBuffer();
 }

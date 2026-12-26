@@ -50,11 +50,38 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData) {
         }
     }
 
+    if (const char *callLogEnv = std::getenv("PAWN_MOCKER_MAX_CALL_LOG")) {
+        try {
+            long long parsed = std::stoll(callLogEnv);
+            if (parsed >= 0) {
+                g_maxCallLog = (size_t)parsed;
+            } else {
+                logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_CALL_LOG must be >= 0, using default %zu", g_maxCallLog);
+            }
+        } catch (...) {
+            logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_CALL_LOG invalid, using default %zu", g_maxCallLog);
+        }
+    }
+
+    if (const char *tickEnv = std::getenv("PAWN_MOCKER_MAX_REQUESTS_PER_TICK")) {
+        try {
+            long long parsed = std::stoll(tickEnv);
+            if (parsed > 0) {
+                g_maxRequestsPerTick = (size_t)parsed;
+            } else {
+                logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_REQUESTS_PER_TICK must be > 0, using default %zu", g_maxRequestsPerTick);
+            }
+        } catch (...) {
+            logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_REQUESTS_PER_TICK invalid, using default %zu", g_maxRequestsPerTick);
+        }
+    }
+
     if (!InitListenSocket(PAWN_MOCKER_PORT)) {
         return false;
     }
 
-    logprintf("[PAWN-MOCKER] listening on 127.0.0.1:%d (maxRecvBuffer=%zu bytes)", PAWN_MOCKER_PORT, MAX_RECV_BUFFER);
+    logprintf("[PAWN-MOCKER] listening on 127.0.0.1:%d (maxRecvBuffer=%zu, maxCallLog=%zu, maxReqPerTick=%zu)",
+        PAWN_MOCKER_PORT, MAX_RECV_BUFFER, g_maxCallLog, g_maxRequestsPerTick);
     return true;
 }
 

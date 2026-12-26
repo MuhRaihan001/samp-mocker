@@ -1,4 +1,4 @@
-name: Build pawn-mocker
+name: Build & Test pawn-mocker
 
 on:
   push:
@@ -30,6 +30,13 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
 
+      - name: Build and run C++ unit tests (Linux x86)
+        run: |
+          g++ -m32 -std=c++17 -O2 -DLINUX -DHAVE_STDINT_H \
+            -I. -Isdk -Isdk/amx \
+            tests/test_mocker.cpp -pthread -o build/test_mocker
+          ./build/test_mocker
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
@@ -55,8 +62,35 @@ jobs:
           cmake -S . -B build -A Win32
           cmake --build build --config Release
 
+      - name: Build and run C++ unit tests (Windows x86)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Compile and execute test_mocker.exe
+        shell: cmd
+        run: |
+          cl /std:c++17 /EHsc /O2 /DWIN32 /DHAVE_STDINT_H /D_CRT_SECURE_NO_WARNINGS /I. /Isdk /Isdk\amx tests\test_mocker.cpp /Fe:build\test_mocker.exe ws2_32.lib
+          build\test_mocker.exe
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: pawn-mocker-windows
           path: build/Release/pawn-mocker.dll
+
+  test-js:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies and run Node.js client unit tests
+        working-directory: js
+        run: |
+          npm ci
+          npm test

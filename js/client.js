@@ -139,6 +139,7 @@ class SampMockClient {
       returnValue: options.returnValue,
       returnType: options.returnType,
       writes: options.writes,
+      maxCallLog: options.maxCallLog,
       // Type of each parameter for this native, index 0 = first param.
       // Example mysql_tquery(handle, query, callback, format, ...vararg):
       // ['i', 's', 's', 's'] -> param 3 (callback) & param 4 (format) will be
@@ -178,6 +179,7 @@ class SampMockClient {
   }
 
   close() {
+    this._rejectAllPending(new Error('connection closed by client'));
     if (this.socket) {
       const socket = this.socket;
       this.socket = null;

@@ -110,10 +110,16 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
    [PAWN-MOCKER] gamemode AMX registered (SYSREQ.D disabled)
    ```
 
-### Optional Environment Variable
+### Optional Environment Variables
 
 - **`PAWN_MOCKER_PORT`** — TCP port to bind on `127.0.0.1` (`1–65535`,
   default `7777`).
+- **`PAWN_MOCKER_MAX_CALL_LOG`** — Default maximum number of call log entries
+  retained per mocked native in the ring buffer (`>= 0`, default `1024`). Can
+  also be overridden per mock via `mockNative(name, { maxCallLog })`.
+- **`PAWN_MOCKER_MAX_REQUESTS_PER_TICK`** — Maximum number of NDJSON requests
+  processed per SA-MP server `ProcessTick()` (`> 0`, default `32`). Remaining
+  buffered requests are processed on subsequent ticks.
 
 ## JavaScript / TypeScript Client (`js/client.js`)
 
@@ -177,7 +183,7 @@ stack.
 | `invoke(name, params?, options?)` | Invoke a `public` Pawn function (`options: { returnType?: 'i' \| 'f' }`). |
 | `getVar(name, type?)` | Read a `pubvar` (`type`: `'i'`, `'f'`, or `'s'`). |
 | `setVar(name, value, type?, options?)` | Write a `pubvar` (`type`: `'i'`, `'f'`, or `'s'`; `options.maxLen` clamps strings). |
-| `mockNative(name, options?)` | Mock a native (`returnValue`, `returnType?: 'i' \| 'f'`, `writes`, `paramTypes`). |
+| `mockNative(name, options?)` | Mock a native (`returnValue`, `returnType?: 'i' \| 'f'`, `writes`, `paramTypes`, `maxCallLog`). |
 | `unmockNative(name)` | Restore a mocked native back to its original address. |
 | `getNativeCalls(name)` | Return recorded call arguments for a mocked native. |
 | `clearNativeCalls(name)` | Clear recorded calls without removing the mock. |
@@ -186,20 +192,58 @@ stack.
 
 ## Testing
 
-- **C++ unit/integration tests** (`tests/test_mocker.cpp`) verify gamemode vs
-  filterscript detection, `SYSREQ.D` prevention (calling a native before and
-  after mock activation), Float return mocking, non-UTF-8 string serialization,
-  and atomic `invoke` stack/heap safety.
-- **SA-MP server end-to-end test** (`tests/test_gamemode.pwn` +
-  `js/test/mock_native.test.js`) can be compiled with `pawncc` and run against
-  a local SA-MP server with `npx jest`.
+- **C++ unit tests** (`tests/test_mocker.cpp`) — run in-process without a
+  SA-MP server; verify gamemode vs filterscript detection, `SYSREQ.D`
+  prevention, integer/float return mocking, parameter `writes`, call log ring
+  buffer eviction, strict mock config validation, non-UTF-8 serialization,
+  atomic `invoke` stack/heap rollback, per-tick request budget, and buffer
+  overflow disconnect/reconnect:
+
+  ```bash
+  # Linux (32-bit)
+  g++ -m32 -std=c++17 -O2 -DLINUX -DHAVE_STDINT_H -I. -Isdk -Isdk/amx \
+    tests/test_mocker.cpp -pthread -o build/test_mocker && ./build/test_mocker
+  ```
+
+  ```powershell
+  # Windows (MinGW 32-bit)
+  g++ -m32 -std=c++17 -O2 -DWIN32 -DHAVE_STDINT_H -I. -Isdk -Isdk/amx `
+    tests/test_mocker.cpp -lws2_32 -o build/test_mocker.exe
+  .\build\test_mocker.exe
+  ```
+
+- **Node.js client unit tests** (`js/tests/client.test.js`) — run in CI and
+  locally with a mock TCP server (no SA-MP server required):
+
+  ```bash
+  cd js && npm test
+  ```
+
+- **SA-MP server integration tests** (`js/test/`) — require a running local
+  SA-MP server with `pawn-mocker` loaded (not executed in CI):
+
+  ```bash
+  cd js && npm run test:integration
+  ```
 
 ## Limitations
 
 - Targets the **gamemode AMX only** (filterscripts are ignored). Multi-AMX is
   not supported.
 - Up to **512** natives can be mocked simultaneously (`MAX_MOCKED_NATIVES`).
-- Fixed **4 MB** receive buffer limit (`MAX_RECV_BUFFER`).
+- **Call log ring buffer:** Each mocked native retains up to
+  `PAWN_MOCKER_MAX_CALL_LOG` entries (default `1024`, or per-mock `maxCallLog`).
+  When capacity is reached, the oldest entries are overwritten while
+  `callCount` continues tracking the exact total number of calls (and
+  `droppedCalls` reports how many entries were evicted).
+- **Per-tick request limit:** Up to `PAWN_MOCKER_MAX_REQUESTS_PER_TICK`
+  requests (default `32`) are processed per `ProcessTick()` so large batches
+  do not stall the game server tick; remaining requests stay queued for the
+  next tick.
+- **Buffer overflow handling:** Receive and send buffers are each capped at
+  **4 MB** (`MAX_RECV_BUFFER` / `MAX_SEND_BUFFER`). If a client exceeds either
+  limit, the plugin disconnects that client and clears its buffers to prevent
+  NDJSON frame desynchronization; new connections are accepted immediately.
 - **JIT plugin caveat:** If a JIT plugin (`AMX_FLAG_JITC`) compiles AMX
   bytecode to native machine code, native table patching may not intercept
   JIT-compiled calls. Disable JIT during unit tests.

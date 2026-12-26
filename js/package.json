@@ -9,7 +9,8 @@
     "client.d.ts"
   ],
   "scripts": {
-    "test": "jest"
+    "test": "jest tests/",
+    "test:integration": "jest test/"
   },
   "keywords": [
     "samp",
