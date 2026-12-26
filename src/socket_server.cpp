@@ -25,6 +25,12 @@
   static const SocketHandle INVALID_SOCKET_HANDLE = -1;
 #endif
 
+#ifdef MSG_NOSIGNAL
+  static const int kSendFlags = MSG_NOSIGNAL;
+#else
+  static const int kSendFlags = 0;
+#endif
+
 using json = nlohmann::json;
 
 static SocketHandle g_listenSocket = INVALID_SOCKET_HANDLE;
@@ -77,7 +83,7 @@ static void DisconnectClient(const char *reason, int errCode = 0) {
 
 static void FlushSendBuffer() {
     while (g_clientSocket != INVALID_SOCKET_HANDLE && !g_sendBuffer.empty()) {
-        int sent = send(g_clientSocket, g_sendBuffer.data(), (int)g_sendBuffer.size(), 0);
+        int sent = send(g_clientSocket, g_sendBuffer.data(), (int)g_sendBuffer.size(), kSendFlags);
         if (sent > 0) {
             g_sendBuffer.erase(0, (size_t)sent);
         } else if (sent == 0) {
@@ -96,7 +102,8 @@ static void FlushSendBuffer() {
 
 static void SendResponse(const json &response) {
     if (g_clientSocket == INVALID_SOCKET_HANDLE) return;
-    g_sendBuffer.append(response.dump());
+    std::string serialized = response.dump(-1, ' ', false, json::error_handler_t::replace);
+    g_sendBuffer.append(serialized);
     g_sendBuffer.push_back('\n');
     FlushSendBuffer();
 }
@@ -197,7 +204,7 @@ static void ProcessLine(const std::string &line) {
             response = json::object();
             response["error"] = std::string("dispatch error: ") + e.what();
         }
-        if (cmd.contains("id")) {
+        if (cmd.is_object() && cmd.contains("id")) {
             response["id"] = cmd["id"];
         }
     }
@@ -224,9 +231,9 @@ void PollSocket() {
         if (n > 0) {
             g_recvBuffer.append(buf, (size_t)n);
 
-            if (g_recvBuffer.size() > g_maxRecvBuffer) {
+            if (g_recvBuffer.size() > MAX_RECV_BUFFER) {
                 logprintf("[PAWN-MOCKER] recv buffer exceeded limit (%zu bytes, limit %zu bytes), buffer cleared",
-                    g_recvBuffer.size(), g_maxRecvBuffer);
+                    g_recvBuffer.size(), MAX_RECV_BUFFER);
                 g_recvBuffer.clear();
                 break;
             }

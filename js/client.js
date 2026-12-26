@@ -111,24 +111,14 @@ class SampMockClient {
       name,
       params,
       returnType: options.returnType,
-      amxIndex: options.amxIndex,
     });
   }
 
-  trigger(name, params = [], options = {}) {
-    return this.invoke(name, params, options);
-  }
-
-  mockCallback(name, params = [], options = {}) {
-    return this.invoke(name, params, options);
-  }
-
-  getVar(name, type = 'i', options = {}) {
+  getVar(name, type = 'i') {
     return this._send({
       action: 'getvar',
       name,
       type,
-      amxIndex: options.amxIndex,
     });
   }
 
@@ -139,7 +129,6 @@ class SampMockClient {
       value,
       type,
       maxLen: options.maxLen,
-      amxIndex: options.amxIndex,
     });
   }
 
@@ -150,71 +139,42 @@ class SampMockClient {
       returnValue: options.returnValue,
       returnType: options.returnType,
       writes: options.writes,
-      sequence: options.sequence,
       // Type of each parameter for this native, index 0 = first param.
       // Example mysql_tquery(handle, query, callback, format, ...vararg):
       // ['i', 's', 's', 's'] -> param 3 (callback) & param 4 (format) will be
       // decoded as strings in getNativeCalls(), instead of raw AMX addresses.
       paramTypes: options.paramTypes,
-      amxIndex: options.amxIndex,
     });
   }
 
-  spyNative(name, options = {}) {
-    return this._send({
-      action: 'spynative',
-      name,
-      paramTypes: options.paramTypes,
-      amxIndex: options.amxIndex,
-    });
-  }
-
-  unmockNative(name, options = {}) {
+  unmockNative(name) {
     return this._send({
       action: 'unmocknative',
       name,
-      amxIndex: options.amxIndex,
     });
   }
 
-  async getNativeCalls(name, options = {}) {
+  async getNativeCalls(name) {
     const resp = await this._send({
       action: 'getnativecalls',
       name,
-      amxIndex: options.amxIndex,
     });
     return resp.calls || [];
   }
 
-  clearNativeCalls(name, options = {}) {
+  clearNativeCalls(name) {
     return this._send({
       action: 'clearnativecalls',
       name,
-      amxIndex: options.amxIndex,
     });
   }
 
-  resetMocks(options = {}) {
-    return this._send({
-      action: 'resetmocks',
-      amxIndex: options.amxIndex,
-    });
-  }
-
-  listAmx() {
-    return this._send({ action: 'listamx' });
+  resetMocks() {
+    return this._send({ action: 'resetmocks' });
   }
 
   ping() {
     return this._send({ action: 'ping' });
-  }
-
-  setConfig(options = {}) {
-    return this._send({ action: 'setconfig', maxRecvBuffer: options.maxRecvBuffer });
-  }
-
-  getConfig() {
-    return this._send({ action: 'getconfig' });
   }
 
   close() {

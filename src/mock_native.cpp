@@ -1,10 +1,10 @@
 #include "mock_native.h"
 #include "amx_native_utils.h"
 #include "globals.h"
-#include <algorithm>
 #include <utility>
 
 MockSlot g_mockSlots[MAX_MOCKED_NATIVES];
+std::unordered_map<std::string, int> g_nameToSlot;
 
 static void ApplyWrites(AMX *amx, cell *params, int argc, const std::vector<json> &writes) {
     for (const auto &w : writes) {
@@ -79,25 +79,12 @@ static cell AMX_NATIVE_CALL MockTrampoline(AMX *amx, cell *params) {
     slot.callLog.push_back(args);
 
     if (logprintf) {
-        logprintf("[PAWN-MOCKER] native called: %s(%s) [%s]",
-            slot.name.c_str(), args.dump().c_str(), slot.active ? "mocked" : "spy");
+        logprintf("[PAWN-MOCKER] native called: %s(%s) [mocked]",
+            slot.name.c_str(), SafeDumpJson(args).c_str());
     }
 
-    if (slot.active) {
-        const MockStep *step = &slot.defaultStep;
-        if (slot.sequenceIndex < slot.sequence.size()) {
-            step = &slot.sequence[slot.sequenceIndex++];
-        }
-
-        ApplyWrites(amx, params, argc, step->writes);
-        return step->hasReturnOverride ? step->returnOverride : 0;
-    }
-
-    if (slot.originalAddress) {
-        AMX_NATIVE original = (AMX_NATIVE)slot.originalAddress;
-        return original(amx, params);
-    }
-    return 0;
+    ApplyWrites(amx, params, argc, slot.writes);
+    return slot.hasReturnOverride ? slot.returnOverride : 0;
 }
 
 template <std::size_t... I>
@@ -108,48 +95,32 @@ static constexpr std::array<AMX_NATIVE, sizeof...(I)> MakeTrampolineTable(std::i
 const std::array<AMX_NATIVE, MAX_MOCKED_NATIVES> g_trampolines =
     MakeTrampolineTable(std::make_index_sequence<MAX_MOCKED_NATIVES>{});
 
-int FindMockSlot(AMX *amx, const std::string &name) {
-    for (int i = 0; i < MAX_MOCKED_NATIVES; i++) {
-        if (g_mockSlots[i].used && g_mockSlots[i].amx == amx && g_mockSlots[i].name == name) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-int AllocMockSlot(AMX *amx, const std::string &name) {
-    int existing = FindMockSlot(amx, name);
-    if (existing >= 0) return existing;
+int AllocMockSlot(const std::string &name) {
+    auto it = g_nameToSlot.find(name);
+    if (it != g_nameToSlot.end()) return it->second;
 
     for (int i = 0; i < MAX_MOCKED_NATIVES; i++) {
         if (!g_mockSlots[i].used) {
             g_mockSlots[i].used = true;
-            g_mockSlots[i].amx = amx;
             g_mockSlots[i].name = name;
+            g_nameToSlot[name] = i;
             return i;
         }
     }
     return -1;
-}
-
-void FreeMockSlot(int slotIdx) {
-    if (slotIdx < 0 || slotIdx >= MAX_MOCKED_NATIVES) return;
-    g_mockSlots[slotIdx] = MockSlot{};
 }
 
 void ResetAllMocks(AMX *amx) {
     for (int i = 0; i < MAX_MOCKED_NATIVES; i++) {
         MockSlot &slot = g_mockSlots[i];
         if (!slot.used) continue;
-        if (amx != nullptr && slot.amx != amx) continue;
-
-        AMX *targetAmx = amx != nullptr ? amx : slot.amx;
-        if (targetAmx && IsAmxLoaded(targetAmx) && slot.installed && slot.originalAddress) {
-            int idx = FindNativeIndexByName(targetAmx, slot.name);
+        if (amx && slot.installed && slot.originalAddress) {
+            int idx = FindNativeIndexByName(amx, slot.name);
             if (idx >= 0) {
-                SetNativeAddress(targetAmx, idx, slot.originalAddress);
+                SetNativeAddress(amx, idx, slot.originalAddress);
             }
         }
         slot = MockSlot{};
     }
+    g_nameToSlot.clear();
 }

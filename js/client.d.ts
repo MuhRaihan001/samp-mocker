@@ -11,15 +11,11 @@ export interface ClientOptions {
   verbose?: boolean;
 }
 
-export interface AmxTargetOptions {
-  amxIndex?: number;
-}
-
-export interface InvokeOptions extends AmxTargetOptions {
+export interface InvokeOptions {
   returnType?: ReturnType;
 }
 
-export interface SetVarOptions extends AmxTargetOptions {
+export interface SetVarOptions {
   maxLen?: number;
 }
 
@@ -34,20 +30,11 @@ export interface NativeWriteSpec {
   sizeParam?: number;
 }
 
-export interface MockStepSpec {
+export interface MockNativeOptions {
   returnValue?: number;
   returnType?: ReturnType;
   writes?: NativeWriteSpec[];
-}
-
-export interface MockNativeOptions extends MockStepSpec, AmxTargetOptions {
-  /** Sequential responses consumed one per call before falling back to returnValue/writes */
-  sequence?: Array<number | MockStepSpec>;
   /** Types of parameters for decoding call logs (index 0 = first param) */
-  paramTypes?: ParamType[];
-}
-
-export interface SpyNativeOptions extends AmxTargetOptions {
   paramTypes?: ParamType[];
 }
 
@@ -65,26 +52,6 @@ export interface GetVarResponse<T = number | string> {
   id?: number;
 }
 
-export interface AmxInfo {
-  index: number;
-  natives: number;
-  isDefault: boolean;
-}
-
-export interface ListAmxResponse {
-  ok: true;
-  count: number;
-  amx: AmxInfo[];
-  id?: number;
-}
-
-export interface ConfigResponse {
-  ok: true;
-  maxRecvBuffer: number;
-  serverPort: number;
-  id?: number;
-}
-
 export declare class SampMockClient {
   host: string;
   port: number;
@@ -97,24 +64,18 @@ export declare class SampMockClient {
   close(): void;
 
   invoke(name: string, params?: PawnParam[], options?: InvokeOptions): Promise<InvokeResponse>;
-  trigger(name: string, params?: PawnParam[], options?: InvokeOptions): Promise<InvokeResponse>;
-  mockCallback(name: string, params?: PawnParam[], options?: InvokeOptions): Promise<InvokeResponse>;
 
-  getVar(name: string, type?: ParamType, options?: AmxTargetOptions): Promise<GetVarResponse>;
+  getVar(name: string, type?: ParamType): Promise<GetVarResponse>;
   setVar(name: string, value: number | string, type?: ParamType, options?: SetVarOptions): Promise<{ ok: true; name: string }>;
 
   mockNative(name: string, options?: MockNativeOptions): Promise<{ ok: true; name: string; mocked: true }>;
-  spyNative(name: string, options?: SpyNativeOptions): Promise<{ ok: true; name: string; spied: true; mocked: false }>;
-  unmockNative(name: string, options?: AmxTargetOptions): Promise<{ ok: true; name: string; mocked: false }>;
+  unmockNative(name: string): Promise<{ ok: true; name: string; mocked: false }>;
 
-  getNativeCalls(name: string, options?: AmxTargetOptions): Promise<Array<Array<number | string | null>>>;
-  clearNativeCalls(name: string, options?: AmxTargetOptions): Promise<{ ok: true; name: string }>;
-  resetMocks(options?: AmxTargetOptions): Promise<{ ok: true }>;
+  getNativeCalls(name: string): Promise<Array<Array<number | string | null>>>;
+  clearNativeCalls(name: string): Promise<{ ok: true; name: string }>;
+  resetMocks(): Promise<{ ok: true }>;
 
-  listAmx(): Promise<ListAmxResponse>;
   ping(): Promise<{ ok: true; pong: true }>;
-  setConfig(options?: { maxRecvBuffer?: number }): Promise<ConfigResponse>;
-  getConfig(): Promise<ConfigResponse>;
 }
 
 export declare const P: {
