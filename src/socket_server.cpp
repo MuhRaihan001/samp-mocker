@@ -197,6 +197,15 @@ static void AcceptNewConnection() {
     g_sendBuffer.clear();
 }
 
+static bool ConstantTimeEquals(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
 static void ProcessLine(const std::string &line) {
     if (line.empty()) return;
 
@@ -213,6 +222,20 @@ static void ProcessLine(const std::string &line) {
     if (!cmd.is_object()) {
         DisconnectClient("non-object JSON frame");
         return;
+    }
+
+    if (!g_authToken.empty()) {
+        bool authorized = cmd.contains("token") && cmd["token"].is_string() &&
+            ConstantTimeEquals(cmd["token"].get<std::string>(), g_authToken);
+        if (!authorized) {
+            json errResp;
+            errResp["error"] = "unauthorized: invalid or missing token";
+            if (cmd.contains("id")) {
+                errResp["id"] = cmd["id"];
+            }
+            SendResponse(errResp);
+            return;
+        }
     }
 
     json response;

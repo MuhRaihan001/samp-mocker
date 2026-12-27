@@ -1,6 +1,7 @@
 #include "mock_native.h"
 #include "amx_native_utils.h"
 #include "globals.h"
+#include <cmath>
 #include <utility>
 
 MockSlot g_mockSlots[MAX_MOCKED_NATIVES];
@@ -46,6 +47,38 @@ json GetOrderedCallLog(const MockSlot &slot) {
         out.push_back(slot.callLog[i]);
     }
     return out;
+}
+
+static bool RuleMatchesArgs(const MockRule &rule, const json &args) {
+    if (rule.matchers.size() > args.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < rule.matchers.size(); i++) {
+        const MockArgMatcher &m = rule.matchers[i];
+        if (m.kind == MockMatcherKind::Any) continue;
+
+        const json &actual = args[i];
+        switch (m.kind) {
+            case MockMatcherKind::Int:
+                if (!actual.is_number_integer() || actual.get<long long>() != m.intValue) {
+                    return false;
+                }
+                break;
+            case MockMatcherKind::Float:
+                if (!actual.is_number() || std::fabs(actual.get<double>() - m.floatValue) > 1e-4) {
+                    return false;
+                }
+                break;
+            case MockMatcherKind::String:
+                if (!actual.is_string() || actual.get<std::string>() != m.strValue) {
+                    return false;
+                }
+                break;
+            case MockMatcherKind::Any:
+                break;
+        }
+    }
+    return true;
 }
 
 static void ApplyWrites(AMX *amx, cell *params, int argc, const std::vector<MockWrite> &writes) {
@@ -123,7 +156,21 @@ static cell AMX_NATIVE_CALL MockTrampoline(AMX *amx, cell *params) {
             slot.name.c_str(), SafeDumpJson(args).c_str());
     }
 
+    // Match conditional rules against decoded args before moving args into callLog.
+    const MockRule *matchedRule = nullptr;
+    for (const auto &rule : slot.rules) {
+        if (RuleMatchesArgs(rule, args)) {
+            matchedRule = &rule;
+            break;
+        }
+    }
+
     RecordCall(slot, std::move(args));
+
+    if (matchedRule) {
+        ApplyWrites(amx, params, argc, matchedRule->writes);
+        return matchedRule->hasReturnOverride ? matchedRule->returnOverride : 0;
+    }
 
     ApplyWrites(amx, params, argc, slot.writes);
     return slot.hasReturnOverride ? slot.returnOverride : 0;

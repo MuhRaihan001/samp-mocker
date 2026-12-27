@@ -1,5 +1,45 @@
 const net = require('net');
 
+class PlayerSimulator {
+  constructor(client, playerid) {
+    this.client = client;
+    this.id = playerid;
+    this._connected = false;
+  }
+
+  async connect() {
+    const res = await this.client.invoke('OnPlayerConnect', [P.int(this.id)]);
+    this._connected = true;
+    return res;
+  }
+
+  async disconnect(reason = 1) {
+    const res = await this.client.invoke('OnPlayerDisconnect', [P.int(this.id), P.int(reason)]);
+    this._connected = false;
+    return res;
+  }
+
+  spawn() {
+    return this.client.invoke('OnPlayerSpawn', [P.int(this.id)]);
+  }
+
+  death(killerid = 65535, reason = 0) {
+    return this.client.invoke('OnPlayerDeath', [P.int(this.id), P.int(killerid), P.int(reason)]);
+  }
+
+  say(text) {
+    return this.client.invoke('OnPlayerText', [P.int(this.id), P.str(text)]);
+  }
+
+  command(cmdtext) {
+    return this.client.invoke('OnPlayerCommandText', [P.int(this.id), P.str(cmdtext)]);
+  }
+
+  isConnected() {
+    return this._connected;
+  }
+}
+
 class SampMockClient {
   constructor(host = '127.0.0.1', port = 7777, opts = {}) {
     this.host = host;
@@ -10,33 +50,58 @@ class SampMockClient {
     this.nextId = 1;
     this.timeoutMs = opts.timeoutMs ?? 5000;
     this.verbose = opts.verbose ?? false;
+    this.token = opts.token ?? null;
+  }
+
+  isConnected() {
+    return Boolean(this.socket && !this.socket.destroyed);
   }
 
   connect() {
     return new Promise((resolve, reject) => {
       let settled = false;
       const socket = net.createConnection(this.port, this.host, () => {
+        if (settled) return;
         settled = true;
+        clearTimeout(connectTimer);
         resolve();
       });
+
+      const connectTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        if (this.socket === socket) this.socket = null;
+        reject(new Error(`timeout (${this.timeoutMs}ms) connecting to ${this.host}:${this.port}`));
+      }, this.timeoutMs);
+
       this.socket = socket;
+      this.buffer = '';
       socket.setEncoding('utf8');
 
       socket.on('error', (err) => {
+        clearTimeout(connectTimer);
         if (!settled) {
           settled = true;
           reject(err);
         }
-        this._rejectAllPending(err);
+        if (this.socket === socket) {
+          this._rejectAllPending(err);
+        }
       });
 
-      socket.on('data', (chunk) => this._onData(chunk));
+      socket.on('data', (chunk) => {
+        if (this.socket === socket) {
+          this._onData(chunk);
+        }
+      });
 
       socket.on('close', () => {
+        clearTimeout(connectTimer);
         if (this.socket === socket) {
           this.socket = null;
+          this._rejectAllPending(new Error('connection to pawn-mocker lost'));
         }
-        this._rejectAllPending(new Error('connection to pawn-mocker lost'));
       });
     });
   }
@@ -92,7 +157,9 @@ class SampMockClient {
     }
 
     const id = this.nextId++;
-    const fullPayload = { ...payload, id };
+    const fullPayload = this.token !== null
+      ? { ...payload, token: this.token, id }
+      : { ...payload, id };
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -139,6 +206,7 @@ class SampMockClient {
       returnValue: options.returnValue,
       returnType: options.returnType,
       writes: options.writes,
+      when: options.when,
       maxCallLog: options.maxCallLog,
       // Type of each parameter for this native, index 0 = first param.
       // Example mysql_tquery(handle, query, callback, format, ...vararg):
@@ -155,12 +223,48 @@ class SampMockClient {
     });
   }
 
-  async getNativeCalls(name) {
+  async getNativeCallInfo(name) {
     const resp = await this._send({
       action: 'getnativecalls',
       name,
     });
-    return resp.calls || [];
+    return {
+      callCount: resp.callCount ?? (resp.calls ? resp.calls.length : 0),
+      droppedCalls: resp.droppedCalls ?? 0,
+      maxCallLog: resp.maxCallLog ?? 0,
+      calls: resp.calls || [],
+    };
+  }
+
+  async getNativeCalls(name) {
+    const info = await this.getNativeCallInfo(name);
+    return info.calls;
+  }
+
+  async getNativeCallCount(name) {
+    const info = await this.getNativeCallInfo(name);
+    return info.callCount;
+  }
+
+  async wasNativeCalled(name) {
+    return (await this.getNativeCallCount(name)) > 0;
+  }
+
+  async getLastNativeCall(name) {
+    const calls = await this.getNativeCalls(name);
+    return calls.length > 0 ? calls[calls.length - 1] : null;
+  }
+
+  async hasNativeCallMatching(name, expectedArgs) {
+    const calls = await this.getNativeCalls(name);
+    return calls.some((actual) => {
+      if (expectedArgs.length > actual.length) return false;
+      return expectedArgs.every((matcher, idx) => {
+        if (matcher === null || matcher === undefined) return true;
+        if (typeof matcher === 'function') return Boolean(matcher(actual[idx]));
+        return actual[idx] === matcher;
+      });
+    });
   }
 
   clearNativeCalls(name) {
@@ -176,6 +280,10 @@ class SampMockClient {
 
   ping() {
     return this._send({ action: 'ping' });
+  }
+
+  player(playerid) {
+    return new PlayerSimulator(this, playerid);
   }
 
   close() {
@@ -195,4 +303,4 @@ const P = {
   str: (value) => ({ type: 's', value }),
 };
 
-module.exports = { SampMockClient, P };
+module.exports = { SampMockClient, PlayerSimulator, P };

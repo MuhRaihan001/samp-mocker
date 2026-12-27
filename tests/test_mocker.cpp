@@ -588,7 +588,52 @@ int main() {
         // Verify previously active mock (777) was NOT corrupted by failed reconfigurations!
         json stillActive = Dispatch({{"action", "invoke"}, {"name", "CallMoney"}, {"params", json::array()}});
         assert(stillActive["ok"] == true && stillActive["return"] == 777);
+
+        // Invalid `when` rule must also fail atomically without corrupting active mock
+        assert(Dispatch({
+            {"action", "mocknative"},
+            {"name", "GetPlayerMoney"},
+            {"when", json::array({{{"args", json::array()}, {"returnValue", 1}}})}
+        }).contains("error"));
+        stillActive = Dispatch({{"action", "invoke"}, {"name", "CallMoney"}, {"params", json::array()}});
+        assert(stillActive["ok"] == true && stillActive["return"] == 777);
         std::cout << "[PASS] Strict mock config validation rejects invalid configs atomically\n";
+    }
+
+    // 7b. Conditional mocking (`when` rules with exact args, wildcard null, and fallback)
+    {
+        assert(Dispatch({
+            {"action", "mocknative"},
+            {"name", "GetPlayerMoney"},
+            {"returnValue", 10}, // fallback when no rule matches
+            {"when", json::array({
+                {{"args", json::array({0})}, {"returnValue", 5000}},
+                {{"args", json::array({1})}, {"returnValue", 250}},
+                {{"args", json::array({nullptr, 99})}, {"returnValue", 999}}
+            })}
+        })["ok"] == true);
+
+        json r0 = Dispatch({{"action", "invoke"}, {"name", "CallMoney"}, {"params", json::array({{{"type", "i"}, {"value", 0}}})}});
+        json r1 = Dispatch({{"action", "invoke"}, {"name", "CallMoney"}, {"params", json::array({{{"type", "i"}, {"value", 1}}})}});
+        json rWild = Dispatch({{"action", "invoke"}, {"name", "CallMoney"}, {"params", json::array({{{"type", "i"}, {"value", 7}}, {{"type", "i"}, {"value", 99}}})}});
+        json rDef = Dispatch({{"action", "invoke"}, {"name", "CallMoney"}, {"params", json::array({{{"type", "i"}, {"value", 42}}})}});
+        assert(r0["return"] == 5000);
+        assert(r1["return"] == 250);
+        assert(rWild["return"] == 999);
+        assert(rDef["return"] == 10);
+        std::cout << "[PASS] Conditional mocking (when rules + wildcard + fallback) works accurately\n";
+    }
+
+    // 7c. Pubvar strict validation & read/write
+    {
+        assert(Dispatch({{"action", "getvar"}, {"name", "gBadUtf8"}, {"type", "x"}}).contains("error"));
+        assert(Dispatch({{"action", "setvar"}, {"name", "gBadUtf8"}, {"type", "s"}, {"value", 123}}).contains("error"));
+        assert(Dispatch({{"action", "setvar"}, {"name", "gBadUtf8"}, {"type", "s"}, {"value", "ok-str"}, {"maxLen", 16}})["ok"] == true);
+        json readBack = Dispatch({{"action", "getvar"}, {"name", "gBadUtf8"}, {"type", "s"}});
+        assert(readBack["ok"] == true && readBack["value"] == "ok-str");
+        // Restore invalid UTF-8 bytes for test 9 below
+        assert(Dispatch({{"action", "setvar"}, {"name", "gBadUtf8"}, {"type", "s"}, {"value", std::string("\xFF\xFEhello\x80", 8)}, {"maxLen", 16}})["ok"] == true);
+        std::cout << "[PASS] Pubvar strict validation and read/write work accurately\n";
     }
 
     // 8. Reset mocks restores all natives
@@ -744,6 +789,27 @@ int main() {
         closesocket(okCli);
         CloseSockets();
         std::cout << "[PASS] Cross-protocol HTTP POST disconnects on first non-JSON line without executing body\n";
+
+        // 10d. Optional authentication token (`PAWN_MOCKER_TOKEN`)
+        g_authToken = "secret-test-token";
+        assert(InitListenSocket(testPort));
+        SocketHandle authCli = ConnectLocalhost(testPort);
+        assert(SendAll(authCli,
+            "{\"action\":\"ping\",\"id\":1}\n"
+            "{\"action\":\"ping\",\"token\":\"wrong\",\"id\":2}\n"
+            "{\"action\":\"ping\",\"token\":\"secret-test-token\",\"id\":3}\n"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        PollSocket();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::string authResp = RecvAvailable(authCli);
+        assert(authResp.find("\"id\":1") != std::string::npos);
+        assert(authResp.find("unauthorized") != std::string::npos);
+        assert(authResp.find("\"id\":3") != std::string::npos);
+        assert(authResp.find("\"pong\":true") != std::string::npos);
+        closesocket(authCli);
+        CloseSockets();
+        g_authToken.clear();
+        std::cout << "[PASS] Optional PAWN_MOCKER_TOKEN enforces constant-time request authentication\n";
     }
 
     AmxUnload(&gmImg.amx);

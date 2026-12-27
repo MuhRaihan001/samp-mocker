@@ -201,4 +201,91 @@ describe('SampMockClient unit tests', () => {
       await server.close();
     }
   });
+
+  test('attaches auth token when configured and recovers cleanly after reconnect', async () => {
+    const server = await createMockTcpServer((req, socket) => {
+      if (req.token !== 'dev-secret') {
+        socket.write(JSON.stringify({ id: req.id, error: 'unauthorized' }) + '\n');
+        return;
+      }
+      socket.write(JSON.stringify({ id: req.id, ok: true, pong: true }) + '\n');
+    });
+
+    const client = new SampMockClient('127.0.0.1', server.port, { token: 'dev-secret' });
+    try {
+      await client.connect();
+      expect(client.isConnected()).toBe(true);
+      expect(await client.ping()).toMatchObject({ ok: true, pong: true });
+
+      client.close();
+      expect(client.isConnected()).toBe(false);
+
+      // Reconnect and verify requests succeed again
+      await client.connect();
+      expect(client.isConnected()).toBe(true);
+      expect(await client.ping()).toMatchObject({ ok: true, pong: true });
+    } finally {
+      client.close();
+      await server.close();
+    }
+  });
+
+  test('provides native call inspection helpers and player simulation API', async () => {
+    const invoked = [];
+    const server = await createMockTcpServer((req, socket) => {
+      if (req.action === 'getnativecalls') {
+        socket.write(JSON.stringify({
+          id: req.id,
+          ok: true,
+          callCount: 5,
+          droppedCalls: 3,
+          maxCallLog: 2,
+          calls: [[0, 250], [1, 500]],
+        }) + '\n');
+      } else if (req.action === 'invoke') {
+        invoked.push({ name: req.name, params: req.params });
+        socket.write(JSON.stringify({ id: req.id, ok: true, name: req.name, return: 1 }) + '\n');
+      } else {
+        socket.write(JSON.stringify({ id: req.id, ok: true }) + '\n');
+      }
+    });
+
+    const client = new SampMockClient('127.0.0.1', server.port);
+    try {
+      await client.connect();
+
+      expect(await client.wasNativeCalled('GivePlayerMoney')).toBe(true);
+      expect(await client.getNativeCallCount('GivePlayerMoney')).toBe(5);
+      expect(await client.getLastNativeCall('GivePlayerMoney')).toEqual([1, 500]);
+      expect(await client.hasNativeCallMatching('GivePlayerMoney', [1, (amt) => amt >= 500])).toBe(true);
+      expect(await client.hasNativeCallMatching('GivePlayerMoney', [null, 250])).toBe(true);
+      expect(await client.hasNativeCallMatching('GivePlayerMoney', [2, 500])).toBe(false);
+
+      const info = await client.getNativeCallInfo('GivePlayerMoney');
+      expect(info).toMatchObject({ callCount: 5, droppedCalls: 3, maxCallLog: 2 });
+
+      const player = client.player(3);
+      expect(player.isConnected()).toBe(false);
+      await player.connect();
+      expect(player.isConnected()).toBe(true);
+      await player.spawn();
+      await player.say('hello');
+      await player.command('/help');
+      await player.disconnect(1);
+      expect(player.isConnected()).toBe(false);
+
+      expect(invoked.map((x) => x.name)).toEqual([
+        'OnPlayerConnect',
+        'OnPlayerSpawn',
+        'OnPlayerText',
+        'OnPlayerCommandText',
+        'OnPlayerDisconnect',
+      ]);
+      expect(invoked[0].params).toEqual([P.int(3)]);
+      expect(invoked[2].params).toEqual([P.int(3), P.str('hello')]);
+    } finally {
+      client.close();
+      await server.close();
+    }
+  });
 });

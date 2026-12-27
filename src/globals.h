@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 #include "../sdk/amx/amx.h"
 
 extern void *pAMXFunctions;
@@ -10,6 +11,7 @@ extern AMX *g_amx;
 extern cell g_savedSysreqD;
 
 extern int PAWN_MOCKER_PORT;
+extern std::string g_authToken;
 extern size_t g_maxCallLog;
 extern size_t g_maxRequestsPerTick;
 

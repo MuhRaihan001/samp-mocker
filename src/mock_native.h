@@ -34,6 +34,27 @@ struct MockWrite {
     int           sizeParam = 0;  // 0 = unset, >= 1 = 1-based param holding buffer length
 };
 
+enum class MockMatcherKind {
+    Any,    // null wildcard: matches any argument at this position
+    Int,
+    Float,
+    String
+};
+
+struct MockArgMatcher {
+    MockMatcherKind kind = MockMatcherKind::Any;
+    long long       intValue = 0;
+    double          floatValue = 0.0;
+    std::string     strValue;
+};
+
+struct MockRule {
+    std::vector<MockArgMatcher> matchers;
+    bool                        hasReturnOverride = false;
+    cell                        returnOverride = 0;
+    std::vector<MockWrite>      writes;
+};
+
 struct MockSlot {
     bool                       used = false;
     bool                       installed = false;
@@ -46,6 +67,7 @@ struct MockSlot {
     size_t                     callLogHead = 0;  // Next overwrite index when full
     size_t                     totalCallCount = 0;
     std::vector<MockWrite>     writes;
+    std::vector<MockRule>      rules;            // Conditional argument-matched rules
     std::vector<MockValueType> paramTypes;
 };
 

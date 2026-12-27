@@ -3,6 +3,7 @@ name: Build & Test pawn-mocker
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -35,7 +36,13 @@ jobs:
           g++ -m32 -std=c++17 -O2 -DLINUX -DHAVE_STDINT_H \
             -I. -Isdk -Isdk/amx \
             tests/test_mocker.cpp -pthread -o build/test_mocker
-          ./build/test_mocker
+          ./build/test_mocker | tee build/cpp-test-linux.log
+          {
+            echo "### Linux x86 C++ Unit Tests"
+            echo '```text'
+            cat build/cpp-test-linux.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
@@ -62,15 +69,25 @@ jobs:
           cmake -S . -B build -A Win32
           cmake --build build --config Release
 
-      - name: Build and run C++ unit tests (Windows x86)
+      - name: Set up MSVC x86 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
-      - name: Compile and execute test_mocker.exe
+
+      - name: Compile and execute C++ unit tests (Windows x86)
         shell: cmd
         run: |
           cl /std:c++17 /EHsc /O2 /DWIN32 /DHAVE_STDINT_H /D_CRT_SECURE_NO_WARNINGS /I. /Isdk /Isdk\amx tests\test_mocker.cpp /Fe:build\test_mocker.exe ws2_32.lib
-          build\test_mocker.exe
+          build\test_mocker.exe > build\cpp-test-windows.log
+          type build\cpp-test-windows.log
+
+      - name: Publish Windows C++ test summary
+        shell: pwsh
+        run: |
+          "### Windows x86 C++ Unit Tests" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content build\cpp-test-windows.log | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -79,7 +96,7 @@ jobs:
           path: build/Release/pawn-mocker.dll
 
   test-js:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -93,4 +110,37 @@ jobs:
         working-directory: js
         run: |
           npm install
-          npm test
+          npm test -- --verbose 2>&1 | tee ../jest-unit.log
+          {
+            echo "### Node.js Client Unit Tests"
+            echo '```text'
+            cat ../jest-unit.log
+            echo '```'
+            echo "> **Note:** Live SA-MP/open.mp integration tests (\`js/test/\`) are skipped in CI because \`samp-server\`/\`omp-server\` is not installed on GitHub-hosted runners. Run them locally with \`cd js && npm run test:integration\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: [ build-linux, build-windows, test-js ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: pawn-mocker-linux
+          path: dist
+
+      - name: Download Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: pawn-mocker-windows
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/pawn-mocker.dll
+            dist/pawn-mocker.so

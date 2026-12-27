@@ -1,6 +1,7 @@
 #include "handlers.h"
 #include "globals.h"
 #include "amx_native_utils.h"
+#include "runtime_adapter.h"
 #include "mock_native.h"
 #include <vector>
 #include <string>
@@ -28,6 +29,43 @@ static bool ParseValueType(const std::string &str, MockValueType &outType) {
         return true;
     }
     return false;
+}
+
+static bool ParseReturnOverride(const json &obj, const std::string &prefix,
+                                bool &outHasOverride, cell &outValue, json &outError) {
+    std::string returnType = "i";
+    if (obj.contains("returnType") && !obj["returnType"].is_null()) {
+        if (!obj["returnType"].is_string()) {
+            outError["error"] = prefix + "returnType must be 'i' or 'f'";
+            return false;
+        }
+        returnType = obj["returnType"].get<std::string>();
+        if (returnType != "i" && returnType != "f") {
+            outError["error"] = prefix + "invalid returnType: " + returnType + " (expected 'i' or 'f')";
+            return false;
+        }
+    }
+
+    outHasOverride = false;
+    outValue = 0;
+    if (obj.contains("returnValue") && !obj["returnValue"].is_null()) {
+        outHasOverride = true;
+        if (returnType == "f") {
+            if (!obj["returnValue"].is_number()) {
+                outError["error"] = prefix + "returnValue must be a number for returnType 'f'";
+                return false;
+            }
+            float f = obj["returnValue"].get<float>();
+            outValue = amx_ftoc(f);
+        } else {
+            if (!obj["returnValue"].is_number_integer()) {
+                outError["error"] = prefix + "returnValue must be an integer for returnType 'i'";
+                return false;
+            }
+            outValue = (cell)obj["returnValue"].get<long long>();
+        }
+    }
+    return true;
 }
 
 static void ReleaseAllocatedStrings(AMX *amx, const std::vector<cell> &allocatedAddrs) {
@@ -209,9 +247,27 @@ json HandleGetVar(const json &cmd) {
         response["error"] = "no gamemode AMX loaded yet";
         return response;
     }
-    std::string name = cmd.value("name", std::string());
+    if (!cmd.contains("name") || !cmd["name"].is_string()) {
+        response["error"] = "field 'name' must be a non-empty string";
+        return response;
+    }
+    std::string name = cmd["name"].get<std::string>();
     if (name.empty()) {
         response["error"] = "field 'name' is empty";
+        return response;
+    }
+
+    std::string typeStr = "i";
+    if (cmd.contains("type") && !cmd["type"].is_null()) {
+        if (!cmd["type"].is_string()) {
+            response["error"] = "field 'type' must be 'i', 'f', or 's'";
+            return response;
+        }
+        typeStr = cmd["type"].get<std::string>();
+    }
+    MockValueType varType;
+    if (!ParseValueType(typeStr, varType)) {
+        response["error"] = "invalid 'type': " + typeStr + " (expected 'i', 'f', or 's')";
         return response;
     }
 
@@ -228,10 +284,9 @@ json HandleGetVar(const json &cmd) {
         return response;
     }
 
-    std::string type = cmd.value("type", "i");
-    if (type == "f") {
+    if (varType == MockValueType::Float) {
         response["value"] = amx_ctof(*physAddr);
-    } else if (type == "s") {
+    } else if (varType == MockValueType::String) {
         int len = 0;
         amx_StrLen(physAddr, &len);
 
@@ -259,10 +314,59 @@ json HandleSetVar(const json &cmd) {
         response["error"] = "no gamemode AMX loaded yet";
         return response;
     }
-    std::string name = cmd.value("name", std::string());
+    if (!cmd.contains("name") || !cmd["name"].is_string()) {
+        response["error"] = "field 'name' must be a non-empty string";
+        return response;
+    }
+    std::string name = cmd["name"].get<std::string>();
     if (name.empty()) {
         response["error"] = "field 'name' is empty";
         return response;
+    }
+
+    std::string typeStr = "i";
+    if (cmd.contains("type") && !cmd["type"].is_null()) {
+        if (!cmd["type"].is_string()) {
+            response["error"] = "field 'type' must be 'i', 'f', or 's'";
+            return response;
+        }
+        typeStr = cmd["type"].get<std::string>();
+    }
+    MockValueType varType;
+    if (!ParseValueType(typeStr, varType)) {
+        response["error"] = "invalid 'type': " + typeStr + " (expected 'i', 'f', or 's')";
+        return response;
+    }
+
+    if (!cmd.contains("value")) {
+        response["error"] = "field 'value' is required";
+        return response;
+    }
+
+    const auto &val = cmd["value"];
+    int maxLen = 0;
+    if (varType == MockValueType::String) {
+        if (!val.is_string()) {
+            response["error"] = "field 'value' must be a string for type 's'";
+            return response;
+        }
+        if (cmd.contains("maxLen") && !cmd["maxLen"].is_null()) {
+            if (!cmd["maxLen"].is_number_integer() || cmd["maxLen"].get<long long>() <= 0) {
+                response["error"] = "field 'maxLen' must be a positive integer";
+                return response;
+            }
+            maxLen = (int)cmd["maxLen"].get<long long>();
+        }
+    } else if (varType == MockValueType::Float) {
+        if (!val.is_number()) {
+            response["error"] = "field 'value' must be a number for type 'f'";
+            return response;
+        }
+    } else {
+        if (!val.is_number_integer()) {
+            response["error"] = "field 'value' must be an integer for type 'i'";
+            return response;
+        }
     }
 
     cell amxAddr = 0;
@@ -278,21 +382,18 @@ json HandleSetVar(const json &cmd) {
         return response;
     }
 
-    std::string type = cmd.value("type", "i");
-    if (type == "f") {
-        float f = cmd.value("value", 0.0f);
+    if (varType == MockValueType::Float) {
+        float f = val.get<float>();
         *physAddr = amx_ftoc(f);
-    } else if (type == "s") {
-        std::string val = cmd.value("value", std::string());
-        size_t writeLimit = val.size() + 1;
-        int maxLen = cmd.value("maxLen", 0);
+    } else if (varType == MockValueType::String) {
+        std::string str = val.get<std::string>();
+        size_t writeLimit = str.size() + 1;
         if (maxLen > 0 && (size_t)maxLen < writeLimit) {
             writeLimit = (size_t)maxLen;
         }
-        amx_SetString(physAddr, val.c_str(), 0, 0, writeLimit);
+        amx_SetString(physAddr, str.c_str(), 0, 0, writeLimit);
     } else {
-        int i = cmd.value("value", 0);
-        *physAddr = (cell)i;
+        *physAddr = (cell)val.get<long long>();
     }
 
     response["ok"] = true;
@@ -314,16 +415,17 @@ static bool SetupTrampoline(AMX *amx, int nativeIdx, int slotIdx, MockSlot &slot
     return true;
 }
 
-static bool ParseWritesConfig(const json &writesJson, std::vector<MockWrite> &outWrites, json &outError) {
+static bool ParseWritesConfig(const json &writesJson, const std::string &basePrefix,
+                              std::vector<MockWrite> &outWrites, json &outError) {
     if (!writesJson.is_array()) {
-        outError["error"] = "field 'writes' must be an array";
+        outError["error"] = basePrefix + "must be an array";
         return false;
     }
 
     outWrites.reserve(writesJson.size());
     for (size_t i = 0; i < writesJson.size(); i++) {
         const auto &w = writesJson[i];
-        const std::string prefix = "writes[" + std::to_string(i) + "]";
+        const std::string prefix = basePrefix + "[" + std::to_string(i) + "]";
 
         if (!w.is_object()) {
             outError["error"] = prefix + " must be an object";
@@ -464,39 +566,72 @@ static bool ParseParamTypesConfig(const json &paramTypesJson, std::vector<MockVa
     return true;
 }
 
-// Validates ALL fields into local temporaries before mutating `slot`.
-static bool ApplyMockConfig(const json &cmd, MockSlot &slot, json &outError) {
-    std::string returnType = "i";
-    if (cmd.contains("returnType") && !cmd["returnType"].is_null()) {
-        if (!cmd["returnType"].is_string()) {
-            outError["error"] = "field 'returnType' must be 'i' or 'f'";
-            return false;
-        }
-        returnType = cmd["returnType"].get<std::string>();
-        if (returnType != "i" && returnType != "f") {
-            outError["error"] = "invalid 'returnType': " + returnType + " (expected 'i' or 'f')";
-            return false;
-        }
+static bool ParseWhenRulesConfig(const json &whenJson, std::vector<MockRule> &outRules, json &outError) {
+    if (!whenJson.is_array()) {
+        outError["error"] = "field 'when' must be an array of conditional mock rules";
+        return false;
     }
 
+    outRules.reserve(whenJson.size());
+    for (size_t i = 0; i < whenJson.size(); i++) {
+        const auto &r = whenJson[i];
+        const std::string prefix = "when[" + std::to_string(i) + "]";
+
+        if (!r.is_object()) {
+            outError["error"] = prefix + " must be an object";
+            return false;
+        }
+        if (!r.contains("args") || !r["args"].is_array() || r["args"].empty()) {
+            outError["error"] = prefix + ".args must be a non-empty array of argument matchers (number, string, or null)";
+            return false;
+        }
+
+        MockRule rule;
+        rule.matchers.reserve(r["args"].size());
+        for (size_t j = 0; j < r["args"].size(); j++) {
+            const auto &arg = r["args"][j];
+            MockArgMatcher m;
+            if (arg.is_null()) {
+                m.kind = MockMatcherKind::Any;
+            } else if (arg.is_number_integer()) {
+                m.kind = MockMatcherKind::Int;
+                m.intValue = arg.get<long long>();
+            } else if (arg.is_number_float()) {
+                m.kind = MockMatcherKind::Float;
+                m.floatValue = arg.get<double>();
+            } else if (arg.is_string()) {
+                m.kind = MockMatcherKind::String;
+                m.strValue = arg.get<std::string>();
+            } else {
+                outError["error"] = prefix + ".args[" + std::to_string(j) +
+                    "] must be an integer, float, string, or null (wildcard)";
+                return false;
+            }
+            rule.matchers.push_back(std::move(m));
+        }
+
+        if (!ParseReturnOverride(r, prefix + ".", rule.hasReturnOverride, rule.returnOverride, outError)) {
+            return false;
+        }
+
+        if (r.contains("writes") && !r["writes"].is_null()) {
+            if (!ParseWritesConfig(r["writes"], prefix + ".writes", rule.writes, outError)) {
+                return false;
+            }
+        }
+
+        outRules.push_back(std::move(rule));
+    }
+
+    return true;
+}
+
+// Validates ALL fields into local temporaries before mutating `slot`.
+static bool ApplyMockConfig(const json &cmd, MockSlot &slot, json &outError) {
     bool hasReturnOverride = false;
     cell returnOverride = 0;
-    if (cmd.contains("returnValue") && !cmd["returnValue"].is_null()) {
-        hasReturnOverride = true;
-        if (returnType == "f") {
-            if (!cmd["returnValue"].is_number()) {
-                outError["error"] = "field 'returnValue' must be a number for returnType 'f'";
-                return false;
-            }
-            float f = cmd["returnValue"].get<float>();
-            returnOverride = amx_ftoc(f);
-        } else {
-            if (!cmd["returnValue"].is_number_integer()) {
-                outError["error"] = "field 'returnValue' must be an integer for returnType 'i'";
-                return false;
-            }
-            returnOverride = (cell)cmd["returnValue"].get<long long>();
-        }
+    if (!ParseReturnOverride(cmd, "field ", hasReturnOverride, returnOverride, outError)) {
+        return false;
     }
 
     size_t callLogCapacity = g_maxCallLog;
@@ -515,7 +650,14 @@ static bool ApplyMockConfig(const json &cmd, MockSlot &slot, json &outError) {
 
     std::vector<MockWrite> parsedWrites;
     if (cmd.contains("writes") && !cmd["writes"].is_null()) {
-        if (!ParseWritesConfig(cmd["writes"], parsedWrites, outError)) {
+        if (!ParseWritesConfig(cmd["writes"], "writes", parsedWrites, outError)) {
+            return false;
+        }
+    }
+
+    std::vector<MockRule> parsedRules;
+    if (cmd.contains("when") && !cmd["when"].is_null()) {
+        if (!ParseWhenRulesConfig(cmd["when"], parsedRules, outError)) {
             return false;
         }
     }
@@ -533,6 +675,7 @@ static bool ApplyMockConfig(const json &cmd, MockSlot &slot, json &outError) {
     slot.hasReturnOverride = hasReturnOverride;
     slot.returnOverride = returnOverride;
     slot.writes = std::move(parsedWrites);
+    slot.rules = std::move(parsedRules);
     slot.paramTypes = std::move(parsedParamTypes);
     return true;
 }
@@ -556,8 +699,7 @@ json HandleMockNative(const json &cmd) {
         return response;
     }
 
-    // Ensure SYSREQ.D stays disabled so native calls always resolve through the native table.
-    g_amx->sysreq_d = 0;
+    RuntimeAdapter::EnsureSysreqDisabled(g_amx);
 
     int slotIdx = AllocMockSlot(name);
     if (slotIdx < 0) {

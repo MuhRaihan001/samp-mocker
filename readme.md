@@ -1,56 +1,82 @@
-# pawn-mocker
+# pawn-mocker (`samp-mocker`)
 
-A SA-MP server plugin that exposes a local TCP/JSON bridge for triggering
-Pawn gamemode callbacks, reading/writing pubvars, and mocking natives directly
-from Node.js. Built for writing gamemode unit tests without a real client.
+A SA-MP / open.mp server plugin that exposes a local TCP/JSON bridge for
+invoking Pawn gamemode callbacks, reading/writing pubvars, and mocking natives
+directly from Node.js and Jest — enabling automated gamemode unit tests
+without a real GTA:SA client.
 
 > **Security Warning:** This plugin is intended **strictly for local testing
-> and development**. Its local TCP endpoint (`127.0.0.1:7777` by default) has
-> no authentication and allows any local process to invoke callbacks, modify
-> pubvars, and mock natives. To mitigate cross-protocol browser attacks (e.g.,
-> HTTP `POST` requests carrying JSON in the body), the plugin immediately
-> disconnects any client that sends a non-JSON or non-object line. Even with
-> this safeguard, **never install this plugin on a production server or in any
-> untrusted environment.**
+> and development**. Its local TCP endpoint (`127.0.0.1:7777` by default)
+> allows local processes to invoke callbacks, modify pubvars, and mock natives.
+> To mitigate cross-protocol browser attacks (e.g., HTTP `POST` requests with
+> JSON in the body), the plugin immediately disconnects any client that sends
+> a non-JSON or non-object line, and supports an optional shared secret via
+> `PAWN_MOCKER_TOKEN`. Even with these safeguards, **never install this plugin
+> on a production server or in any untrusted environment.**
 
-> [!IMPORTANT]
-> You need **both parts**: this server plugin (`.dll` / `.so`) and the Node.js
-> client from npm ([`pawn-mocker`](https://www.npmjs.com/package/pawn-mocker)).
-> Neither one is useful on its own.
+---
 
-## How it works
+## Architecture Overview
 
-The plugin opens a non-blocking TCP listener on `127.0.0.1:7777` (configurable
-via `PAWN_MOCKER_PORT`) and speaks newline-delimited JSON with a fixed 4 MB
-receive buffer limit. Each request is a single JSON object per line; each
-response is a single JSON object per line, matched back by an `id` field.
+```text
+Node.js / Jest (js/client.js)
+        │  newline-delimited JSON over 127.0.0.1:7777 (TCP)
+        ▼
+Socket Server (src/socket_server.cpp)
+  - Non-blocking accept/recv/send inside ProcessTick()
+  - Per-tick request budget (default 32) & 4 MB recv/send caps
+  - Rejects non-JSON frames immediately; optional PAWN_MOCKER_TOKEN check
+        │
+        ▼
+Command Dispatcher & Validators (src/handlers.cpp)
+  - Atomic validation before touching AMX stack/heap or MockSlot
+        │
+        ├──▶ Runtime Adapter (src/runtime_adapter.cpp)
+        │      - Isolates SA-MP / open.mp AMX lifecycle (IsGamemodeAmx,
+        │        SYSREQ.D disable/restore, JIT diagnostics)
+        │
+        └──▶ Native Trampoline Table (src/mock_native.cpp)
+               - 512 compile-time trampolines patched into AMX native table
+               - Conditional `when` matchers, bounds-checked `writes`,
+                 and ring-buffer `callLog`
+```
 
-When the gamemode loads (`AmxLoad`), the plugin identifies the gamemode AMX
-(ignoring filterscripts) and disables AMX `SYSREQ.D` bytecode caching
-(`amx->sysreq_d = 0`) so native calls always resolve through the native table
-via `SYSREQ.C`, even if a native was already called before mocking was enabled.
+All socket I/O and AMX execution run on the server's main `ProcessTick()`
+thread — no extra threads are spawned, eliminating data races on `AMX*` state.
 
-> **Note on default port `7777`:** SA-MP servers listen on **UDP** 7777 by
-> default while `pawn-mocker` listens on **TCP** 7777, so they do not conflict
-> on the OS. Set `PAWN_MOCKER_PORT` if you prefer another port.
+---
+
+## Supported Runtimes
+
+- **SA-MP 0.3.7** (Windows x86 `.dll` and Linux x86 `.so`).
+- **open.mp (`omp-server`)** via its legacy 32-bit SA-MP plugin loader
+  (`plugins/`). Gamemode detection handles dual-mode includes (such as YSI,
+  foreach, sscanf, and open.mp stdlib) that define both `OnGameModeInit` and
+  `OnFilterScriptInit`.
+- **Future native open.mp component support:** AMX lifecycle specifics are
+  isolated in `src/runtime_adapter.{h,cpp}` so a native `IComponent` /
+  `IPawnComponent` adapter can be added without modifying handlers, mocking,
+  or socket code.
+
+---
 
 ## Building & Installation
 
 ### Requirements
 
-- **Target architecture:** **32-bit (x86)** only — SA-MP server plugins must be
-  32-bit (`static_assert(sizeof(AMX_NATIVE) == sizeof(ucell))` enforces this at
-  compile time).
-- **SA-MP Plugin SDK:** The `sdk/` directory is not tracked in git. Clone the
-  SA-MP Plugin SDK into `sdk/` before building:
+- **Target architecture:** **32-bit (x86)** only — SA-MP/open.mp legacy
+  plugins must be 32-bit (`static_assert(sizeof(AMX_NATIVE) == sizeof(ucell))`
+  enforces this at compile time).
+- **SA-MP Plugin SDK:** The `sdk/` directory is not tracked in git. Clone it
+  into `sdk/` before building:
 
   ```bash
   git clone --depth 1 https://github.com/maddinat0r/samp-plugin-sdk.git sdk
   ```
 
 - **Source files required for compilation:** `index.cpp` (which includes
-  `src/*.cpp`) **and** the SA-MP Plugin SDK implementation `sdk/amxplugin.cpp`
-  (along with `sdk/plugincommon.h` and `sdk/amx/amx.h`).
+  `src/*.cpp`) **and** `sdk/amxplugin.cpp` (with `sdk/plugincommon.h` and
+  `sdk/amx/amx.h`).
 - **Compiler:** C++17 compiler — MSVC (`Win32`), MinGW/GCC (`-m32`), or Linux
   GCC (`g++-multilib` with `-m32`).
 
@@ -104,166 +130,145 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
 
 1. Copy `pawn-mocker.dll` (Windows) or `pawn-mocker.so` (Linux) into your
    server's `plugins/` folder.
-2. Enable it, keeping any existing plugins:
+2. Enable it in `server.cfg` (SA-MP) or `config.json` → `pawn.legacy_plugins`
+   (open.mp):
 
-   - **SA-MP** (`server.cfg`):
-
-     ```
-     plugins pawn-mocker.so
-     ```
-
-     (or `pawn-mocker.dll` on Windows)
-
-   - **open.mp** (`config.json`): add `"pawn-mocker"` to `pawn.legacy_plugins`.
-
-3. Start the server. You should see:
-
+   ```text
+   plugins pawn-mocker.so
    ```
-   [PAWN-MOCKER] listening on 127.0.0.1:7777 (maxRecvBuffer=4194304 bytes)
+
+3. Link or require the Node.js client from `js/`:
+
+   ```bash
+   cd js && npm link
+   ```
+
+4. Start the server. You should see:
+
+   ```text
+   [PAWN-MOCKER] listening on 127.0.0.1:7777 (maxRecvBuffer=4194304, maxCallLog=1024, maxReqPerTick=32, auth=off)
    [PAWN-MOCKER] gamemode AMX registered (SYSREQ.D disabled)
    ```
 
-### Optional Environment Variables
+---
 
-- **`PAWN_MOCKER_PORT`** — TCP port to bind on `127.0.0.1` (`1–65535`,
-  default `7777`).
-- **`PAWN_MOCKER_MAX_CALL_LOG`** — Default maximum number of call log entries
-  retained per mocked native in the ring buffer (`>= 0`, default `1024`). Can
-  also be overridden per mock via `mockNative(name, { maxCallLog })`.
-- **`PAWN_MOCKER_MAX_REQUESTS_PER_TICK`** — Maximum number of NDJSON requests
-  processed per SA-MP server `ProcessTick()` (`> 0`, default `32`). Remaining
-  buffered requests are processed on subsequent ticks.
+## Configuration (Environment Variables)
 
-## JavaScript / TypeScript Client
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PAWN_MOCKER_PORT` | `7777` | TCP port bound on `127.0.0.1` (`1–65535`). SA-MP/open.mp uses UDP 7777 so TCP 7777 does not conflict, but you can override it. |
+| `PAWN_MOCKER_TOKEN` | *(empty / off)* | Optional shared secret. When set, every JSON request must include a matching `"token"` (verified in constant time). Pass `{ token }` to `new SampMockClient(...)`. |
+| `PAWN_MOCKER_MAX_CALL_LOG` | `1024` | Default ring-buffer capacity per mocked native (`>= 0`). Can also be overridden per mock via `mockNative(name, { maxCallLog })`. |
+| `PAWN_MOCKER_MAX_REQUESTS_PER_TICK` | `32` | Maximum NDJSON requests processed per `ProcessTick()` (`> 0`). Remaining buffered requests are processed on subsequent ticks. |
 
-Install the client in your own test project (you don't need to clone this
-repository to use it):
+---
 
-```bash
-npm install --save-dev pawn-mocker jest
-```
+## API Reference (`js/client.js` & `js/client.d.ts`)
 
-### Quick start
+### Low-Level Bridge Methods
 
-Add this to your gamemode, then compile it and restart the server:
+| Method | Description |
+| --- | --- |
+| `new SampMockClient(host?, port?, opts?)` | `opts`: `{ timeoutMs?: 5000, verbose?: false, token?: string }`. |
+| `connect()` / `close()` / `isConnected()` | Connect (with `timeoutMs` timeout), close (rejects in-flight pending requests immediately), or inspect connection state. |
+| `invoke(name, params?, options?)` | Invoke a `public` Pawn function (`options: { returnType?: 'i' \| 'f' }`). |
+| `getVar(name, type?)` | Read a `pubvar` (`type`: `'i'`, `'f'`, or `'s'`). |
+| `setVar(name, value, type?, options?)` | Write a `pubvar` (`type`: `'i'`, `'f'`, or `'s'`; `options.maxLen` clamps strings). |
+| `mockNative(name, options?)` | Mock a native (`returnValue`, `returnType?: 'i' \| 'f'`, `writes`, `when`, `paramTypes`, `maxCallLog`). |
+| `unmockNative(name)` | Restore a mocked native to its original AMX address. |
+| `getNativeCalls(name)` | Return recorded call argument arrays (`calls[]`). |
+| `getNativeCallInfo(name)` | Return `{ callCount, droppedCalls, maxCallLog, calls }`. |
+| `clearNativeCalls(name)` | Reset recorded calls and `callCount` for a mocked native. |
+| `resetMocks()` | Restore all mocked natives back to their original addresses. |
+| `ping()` | Health check (`{ ok: true, pong: true }`). |
 
-```pawn
-forward HaloNode();
-public HaloNode()
-{
-    print("Hai Nodejs");
-    return 1;
-}
-```
+### Inspection Helpers & Player Simulation
 
-Create `tests/halo.test.js`:
+| Helper | Description |
+| --- | --- |
+| `wasNativeCalled(name)` | Returns `true` if `callCount > 0`. |
+| `getNativeCallCount(name)` | Returns exact `callCount` (even if ring buffer evicted older entries). |
+| `getLastNativeCall(name)` | Returns the most recent call's arguments array, or `null`. |
+| `hasNativeCallMatching(name, matchers)` | Returns `true` if any recorded call matches `matchers` (exact value, `null` wildcard, or predicate `(val) => bool`). |
+| `client.player(playerid)` | Returns a `PlayerSimulator` with `connect()`, `disconnect(reason?)`, `spawn()`, `death(killerid?, reason?)`, `say(text)`, `command(cmdtext)`, and local `isConnected()`. |
+
+---
+
+## Examples
+
+### Native Mocking (Return Values, Float, Out-Params, and Conditional `when`)
 
 ```js
-const { SampMockClient } = require('pawn-mocker');
+const { SampMockClient, P } = require('pawn-mocker'); // or require('./js/client')
 
-describe('HaloNode', () => {
-  const client = new SampMockClient('127.0.0.1', 7777);
-
-  beforeAll(() => client.connect());
-  afterAll(async () => {
-    await client.resetMocks();
-    client.close();
-  });
-
-  test('prints a greeting', async () => {
-    await client.mockNative('print', { paramTypes: ['s'] });
-
-    const result = await client.invoke('HaloNode');
-
-    expect(result.return).toBe(1);
-    expect(await client.getNativeCalls('print')).toEqual([['Hai Nodejs']]);
-  });
+const client = new SampMockClient('127.0.0.1', 7777, {
+  token: process.env.PAWN_MOCKER_TOKEN, // optional
 });
-```
-
-Run it while the server is running:
-
-```bash
-npx jest --runInBand
-```
-
-### Usage examples
-
-```js
-const { SampMockClient, P } = require('pawn-mocker');
-
-const client = new SampMockClient('127.0.0.1', 7777);
-
 await client.connect();
 
-// 1. Trigger a public callback in the gamemode
-await client.invoke('OnPlayerConnect', [P.int(0)]);
-
-// Public callback returning Float:
-const dist = await client.invoke(
-  'GetDistanceToBase',
-  [P.int(0)],
-  { returnType: 'f' }
-);
-
-// 2. Read / write pubvars (int, float, or string)
-const { value } = await client.getVar('gGameState', 'i');
-await client.setVar('gGameState', 1, 'i');
-await client.setVar('gServerTitle', 'Test Mode', 's', { maxLen: 64 });
-
-// 3. Mock an integer-returning native (default returnType is 'i')
+// 1. Simple integer return mock
 await client.mockNative('GetPlayerMoney', { returnValue: 5000 });
 
-// 4. Mock a Float-returning native using returnType: 'f'
+// 2. Conditional mocking per argument (null = wildcard, returnValue = fallback)
+await client.mockNative('GetPlayerMoney', {
+  returnValue: 0,
+  when: [
+    { args: [0], returnValue: 5000 }, // playerid 0
+    { args: [1], returnValue: 250 },  // playerid 1
+  ],
+});
+
+// 3. Float-returning native
 await client.mockNative('GetPlayerDistanceFromPoint', {
   returnValue: 42.5,
   returnType: 'f',
 });
 
-// 5. Mock out-parameters (with sizeParam / maxLen clamping for strings)
+// 4. Out-parameter writes (string writes REQUIRE sizeParam or maxLen)
 await client.mockNative('GetPlayerName', {
-  returnValue: 8,
-  writes: [{ param: 2, type: 's', value: 'TestUser', sizeParam: 3 }],
+  returnValue: 5,
+  writes: [{ param: 2, type: 's', value: 'Alice', sizeParam: 3 }],
 });
-
-// 6. Inspect or clear recorded calls
-const calls = await client.getNativeCalls('GetPlayerMoney');
-await client.clearNativeCalls('GetPlayerMoney');
-
-// 7. Restore a single native or reset all mocks
-await client.unmockNative('GetPlayerMoney');
-await client.resetMocks();
-
-client.close();
 ```
 
-`P.int`, `P.float`, and `P.str` build tagged parameters for `invoke()`, since
-the plugin validates and converts every argument before pushing onto the AMX
-stack.
+### Callback & Player Simulation Testing (Jest)
 
-### API Reference
+```js
+const { SampMockClient } = require('pawn-mocker');
 
-| Method | Description |
-| --- | --- |
-| `connect()` / `close()` | Connect to or disconnect from the plugin TCP bridge. |
-| `invoke(name, params?, options?)` | Invoke a `public` Pawn function (`options: { returnType?: 'i' \| 'f' }`). |
-| `getVar(name, type?)` | Read a `pubvar` (`type`: `'i'`, `'f'`, or `'s'`). |
-| `setVar(name, value, type?, options?)` | Write a `pubvar` (`type`: `'i'`, `'f'`, or `'s'`; `options.maxLen` clamps strings). |
-| `mockNative(name, options?)` | Mock a native (`returnValue`, `returnType?: 'i' \| 'f'`, `writes`, `paramTypes`, `maxCallLog`). |
-| `unmockNative(name)` | Restore a mocked native back to its original address. |
-| `getNativeCalls(name)` | Return recorded call arguments for a mocked native. |
-| `clearNativeCalls(name)` | Clear recorded calls without removing the mock. |
-| `resetMocks()` | Restore all mocked natives back to their original addresses. |
-| `ping()` | Health check (`{ ok: true, pong: true }`). |
+describe('Player join bonus', () => {
+  const client = new SampMockClient();
 
-## Testing
+  beforeAll(() => client.connect());
+  afterEach(() => client.resetMocks());
+  afterAll(() => client.close());
 
-- **C++ unit tests** (`tests/test_mocker.cpp`) — run in-process without a
-  SA-MP server; verify gamemode vs filterscript detection, `SYSREQ.D`
-  prevention, integer/float return mocking, parameter `writes`, call log ring
-  buffer eviction, strict mock config validation, non-UTF-8 serialization,
-  atomic `invoke` stack/heap rollback, per-tick request budget, and buffer
-  overflow disconnect/reconnect:
+  test('gives starting money to a connecting player', async () => {
+    await client.mockNative('GetPlayerMoney', { returnValue: 0 });
+    await client.mockNative('GivePlayerMoney', { returnValue: 1 });
+
+    const player = client.player(0);
+    await player.connect();
+
+    expect(player.isConnected()).toBe(true);
+    expect(await client.getNativeCallCount('GivePlayerMoney')).toBe(1);
+    expect(await client.hasNativeCallMatching('GivePlayerMoney', [0, (amt) => amt >= 500])).toBe(true);
+  });
+});
+```
+
+Run Jest sequentially with `--runInBand`:
+
+```bash
+npx jest --runInBand
+```
+
+---
+
+## Testing & CI
+
+- **C++ unit & TCP loopback tests** (`tests/test_mocker.cpp`) — run in-process
+  without a SA-MP server:
 
   ```bash
   # Linux (32-bit)
@@ -279,51 +284,60 @@ stack.
   ```
 
 - **Node.js client unit tests** (`js/tests/client.test.js`) — run in CI and
-  locally with a mock TCP server (no SA-MP server required):
+  locally with an in-process mock TCP server:
 
   ```bash
   cd js && npm test
   ```
 
-- **SA-MP server integration tests** (`tests/test_gamemode.pwn` + `js/test/`) —
-  require a running local SA-MP server with `pawn-mocker` loaded (not executed
-  in CI). Always run Jest with `--runInBand` because the plugin accepts only
-  one TCP client connection at a time:
+- **Live SA-MP / open.mp integration tests** (`tests/test_gamemode.pwn` +
+  `js/test/`) — require a running local server with `pawn-mocker` loaded
+  (explicitly marked skipped in CI):
 
   ```bash
-  cd js && npx jest test/ --runInBand
-  # or: npm run test:integration
+  cd js && npm run test:integration
   ```
 
-## Limitations
+- **CI/CD (`.github/workflows/build.yml`):** Builds 32-bit Linux `.so` and
+  Windows `.dll`, runs C++ and Node.js unit tests with step summaries, uploads
+  build artifacts, and automatically publishes GitHub Releases on `v*` tags.
 
-- **Single client connection:** The plugin accepts only one TCP client at a
-  time; a new connection replaces the previous one. When running multiple Jest
-  test files against a live server, run Jest sequentially with `--runInBand`
-  (`npx jest --runInBand`) so parallel workers do not disconnect each other.
+---
+
+## Troubleshooting
+
+- **`connection to pawn-mocker lost` when running multiple Jest files:**
+  Jest runs test files in parallel by default, and `pawn-mocker` allows only
+  one active TCP client. Run Jest with `npx jest --runInBand`.
+- **`no gamemode AMX loaded yet`:**
+  Make sure your gamemode defines `OnGameModeInit` / `OnGameModeExit` or
+  `main()`. Pure filterscripts are intentionally ignored.
+- **Native mock not triggered:**
+  Verify `pawn-mocker` logged `gamemode AMX registered (SYSREQ.D disabled)` at
+  startup and that no JIT plugin (`AMX_FLAG_JITC`) is active.
+- **`unauthorized: invalid or missing token`:**
+  `PAWN_MOCKER_TOKEN` is set on the server; pass `{ token: '...' }` to
+  `new SampMockClient(host, port, { token })`.
+
+---
+
+## Known Limitations
+
+- **Single client connection:** Only one TCP client can connect at a time; a
+  new connection replaces the previous one. Use `jest --runInBand`.
+- **Single gamemode AMX:** Targets the gamemode AMX only (filterscripts are
+  ignored; multi-AMX is not supported).
 - **Required bounds for string `writes`:** Every `writes` entry with
-  `type: 's'` must specify either `maxLen` (`> 0`) or `sizeParam` (`>= 1`) to
-  prevent overwriting adjacent AMX memory.
-- Targets the **gamemode AMX only** (filterscripts are ignored). Multi-AMX is
-  not supported.
-- Up to **512** natives can be mocked simultaneously (`MAX_MOCKED_NATIVES`).
-- **Call log ring buffer:** Each mocked native retains up to
-  `PAWN_MOCKER_MAX_CALL_LOG` entries (default `1024`, or per-mock `maxCallLog`).
-  When capacity is reached, the oldest entries are overwritten while
-  `callCount` continues tracking the exact total number of calls (and
-  `droppedCalls` reports how many entries were evicted).
-- **Per-tick request limit:** Up to `PAWN_MOCKER_MAX_REQUESTS_PER_TICK`
-  requests (default `32`) are processed per `ProcessTick()` so large batches
-  do not stall the game server tick; remaining requests stay queued for the
-  next tick.
-- **Buffer overflow handling:** Receive and send buffers are each capped at
-  **4 MB** (`MAX_RECV_BUFFER` / `MAX_SEND_BUFFER`). If a client exceeds either
-  limit, the plugin disconnects that client and clears its buffers to prevent
-  NDJSON frame desynchronization; new connections are accepted immediately.
-- **JIT plugin caveat:** If a JIT plugin (`AMX_FLAG_JITC`) compiles AMX
-  bytecode to native machine code, native table patching may not intercept
-  JIT-compiled calls. Disable JIT during unit tests.
+  `type: 's'` must specify either `maxLen` (`> 0`) or `sizeParam` (`>= 1`).
+- **Max 512 simultaneous mocked natives** (`MAX_MOCKED_NATIVES`).
+- **Bounded call log ring buffer:** Retains up to `PAWN_MOCKER_MAX_CALL_LOG`
+  entries (default `1024`); oldest entries are evicted while `callCount` stays
+  exact.
+- **4 MB buffer caps:** Exceeding `MAX_RECV_BUFFER` or `MAX_SEND_BUFFER`
+  disconnects the client cleanly to prevent NDJSON frame desynchronization.
+- **JIT plugin caveat:** Disable JIT plugins during unit tests; native table
+  patching cannot intercept JIT-compiled machine code calls.
 - **CrashDetect compatibility:** Disabling `amx->sysreq_d` without replacing
   `amx->callback` is compatible with CrashDetect.
-- Non-UTF-8 bytes in Pawn strings are replaced with the Unicode replacement
-  character (`U+FFFD`) during JSON serialization.
+- **Non-UTF-8 Pawn strings:** Invalid UTF-8 bytes are replaced with `U+FFFD`
+  during JSON serialization.
