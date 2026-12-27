@@ -22,7 +22,7 @@ jobs:
       - name: Ensure SA-MP SDK is present
         run: |
           if [ ! -f sdk/amxplugin.cpp ]; then
-            git clone --depth 1 https://github.com/Zeex/samp-plugin-sdk.git sdk
+            git clone --depth 1 https://github.com/maddinat0r/samp-plugin-sdk.git sdk
           fi
 
       - name: Configure and build (Linux x86)
@@ -53,7 +53,7 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path sdk/amxplugin.cpp)) {
-            git clone --depth 1 https://github.com/Zeex/samp-plugin-sdk.git sdk
+            git clone --depth 1 https://github.com/maddinat0r/samp-plugin-sdk.git sdk
           }
 
       - name: Configure and build (Windows x86)

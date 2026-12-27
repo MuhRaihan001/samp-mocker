@@ -45,7 +45,7 @@ via `SYSREQ.C`, even if a native was already called before mocking was enabled.
   SA-MP Plugin SDK into `sdk/` before building:
 
   ```bash
-  git clone --depth 1 https://github.com/Zeex/samp-plugin-sdk.git sdk
+  git clone --depth 1 https://github.com/maddinat0r/samp-plugin-sdk.git sdk
   ```
 
 - **Source files required for compilation:** `index.cpp` (which includes
