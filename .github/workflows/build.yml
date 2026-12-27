@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -17,7 +17,7 @@ jobs:
       - name: Install 32-bit toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-multilib cmake
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y g++-multilib
 
       - name: Ensure SA-MP SDK is present
         run: |
@@ -92,5 +92,5 @@ jobs:
       - name: Install dependencies and run Node.js client unit tests
         working-directory: js
         run: |
-          npm ci
+          npm install
           npm test
