@@ -137,10 +137,10 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
    plugins pawn-mocker.so
    ```
 
-3. Link or require the Node.js client from `js/`:
+3. Install the Node.js client from npm in your test project (along with Jest):
 
    ```bash
-   cd js && npm link
+   npm install --save-dev pawn-mocker jest
    ```
 
 4. Start the server. You should see:
@@ -163,7 +163,7 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
 
 ---
 
-## API Reference (`js/client.js` & `js/client.d.ts`)
+## API Reference (`pawn-mocker`)
 
 ### Low-Level Bridge Methods
 
@@ -199,7 +199,7 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
 ### Native Mocking (Return Values, Float, Out-Params, and Conditional `when`)
 
 ```js
-const { SampMockClient, P } = require('pawn-mocker'); // or require('./js/client')
+const { SampMockClient, P } = require('pawn-mocker');
 
 const client = new SampMockClient('127.0.0.1', 7777, {
   token: process.env.PAWN_MOCKER_TOKEN, // optional

@@ -1,6 +1,6 @@
 {
   "name": "pawn-mocker",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Node.js client for the pawn-mocker SA-MP server plugin (unit testing & native mocking)",
   "main": "client.js",
   "types": "client.d.ts",
