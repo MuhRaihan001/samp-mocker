@@ -13,6 +13,11 @@ from Node.js. Built for writing gamemode unit tests without a real client.
 > this safeguard, **never install this plugin on a production server or in any
 > untrusted environment.**
 
+> [!IMPORTANT]
+> You need **both parts**: this server plugin (`.dll` / `.so`) and the Node.js
+> client from npm ([`pawn-mocker`](https://www.npmjs.com/package/pawn-mocker)).
+> Neither one is useful on its own.
+
 ## How it works
 
 The plugin opens a non-blocking TCP listener on `127.0.0.1:7777` (configurable
@@ -98,22 +103,20 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
 ### Server Installation
 
 1. Copy `pawn-mocker.dll` (Windows) or `pawn-mocker.so` (Linux) into your
-   SA-MP server's `plugins/` folder.
-2. Add it to `server.cfg` (keeping any existing plugins):
+   server's `plugins/` folder.
+2. Enable it, keeping any existing plugins:
 
-   ```
-   plugins pawn-mocker.so
-   ```
+   - **SA-MP** (`server.cfg`):
 
-   (or `pawn-mocker.dll` on Windows)
+     ```
+     plugins pawn-mocker.so
+     ```
 
-3. Link or require the Node.js client from `js/`:
+     (or `pawn-mocker.dll` on Windows)
 
-   ```bash
-   cd js && npm link
-   ```
+   - **open.mp** (`config.json`): add `"pawn-mocker"` to `pawn.legacy_plugins`.
 
-4. Start the SA-MP server. You should see:
+3. Start the server. You should see:
 
    ```
    [PAWN-MOCKER] listening on 127.0.0.1:7777 (maxRecvBuffer=4194304 bytes)
@@ -131,10 +134,63 @@ g++ -m32 -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -DLINUX -DHAVE_STDINT_
   processed per SA-MP server `ProcessTick()` (`> 0`, default `32`). Remaining
   buffered requests are processed on subsequent ticks.
 
-## JavaScript / TypeScript Client (`js/client.js`)
+## JavaScript / TypeScript Client
+
+Install the client in your own test project (you don't need to clone this
+repository to use it):
+
+```bash
+npm install --save-dev pawn-mocker jest
+```
+
+### Quick start
+
+Add this to your gamemode, then compile it and restart the server:
+
+```pawn
+forward HaloNode();
+public HaloNode()
+{
+    print("Hai Nodejs");
+    return 1;
+}
+```
+
+Create `tests/halo.test.js`:
 
 ```js
-const { SampMockClient, P } = require('pawn-mocker'); // or require('./js/client')
+const { SampMockClient } = require('pawn-mocker');
+
+describe('HaloNode', () => {
+  const client = new SampMockClient('127.0.0.1', 7777);
+
+  beforeAll(() => client.connect());
+  afterAll(async () => {
+    await client.resetMocks();
+    client.close();
+  });
+
+  test('prints a greeting', async () => {
+    await client.mockNative('print', { paramTypes: ['s'] });
+
+    const result = await client.invoke('HaloNode');
+
+    expect(result.return).toBe(1);
+    expect(await client.getNativeCalls('print')).toEqual([['Hai Nodejs']]);
+  });
+});
+```
+
+Run it while the server is running:
+
+```bash
+npx jest --runInBand
+```
+
+### Usage examples
+
+```js
+const { SampMockClient, P } = require('pawn-mocker');
 
 const client = new SampMockClient('127.0.0.1', 7777);
 
