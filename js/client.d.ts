@@ -24,9 +24,9 @@ export interface NativeWriteSpec {
   param: number;
   type?: ParamType;
   value: number | string;
-  /** Optional explicit max buffer length (in cells, including null terminator) for string writes */
+  /** Max buffer length (in cells, including NUL). Required for type 's' unless sizeParam is set. */
   maxLen?: number;
-  /** Optional 1-based Pawn parameter index that holds the destination buffer length */
+  /** 1-based Pawn parameter index holding buffer length. Required for type 's' unless maxLen is set. */
   sizeParam?: number;
 }
 

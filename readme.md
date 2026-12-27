@@ -7,8 +7,11 @@ from Node.js. Built for writing gamemode unit tests without a real client.
 > **Security Warning:** This plugin is intended **strictly for local testing
 > and development**. Its local TCP endpoint (`127.0.0.1:7777` by default) has
 > no authentication and allows any local process to invoke callbacks, modify
-> pubvars, and mock natives. **Never install this plugin on a production server
-> or in any untrusted environment.**
+> pubvars, and mock natives. To mitigate cross-protocol browser attacks (e.g.,
+> HTTP `POST` requests carrying JSON in the body), the plugin immediately
+> disconnects any client that sends a non-JSON or non-object line. Even with
+> this safeguard, **never install this plugin on a production server or in any
+> untrusted environment.**
 
 ## How it works
 
@@ -33,6 +36,13 @@ via `SYSREQ.C`, even if a native was already called before mocking was enabled.
 - **Target architecture:** **32-bit (x86)** only — SA-MP server plugins must be
   32-bit (`static_assert(sizeof(AMX_NATIVE) == sizeof(ucell))` enforces this at
   compile time).
+- **SA-MP Plugin SDK:** The `sdk/` directory is not tracked in git. Clone the
+  SA-MP Plugin SDK into `sdk/` before building:
+
+  ```bash
+  git clone --depth 1 https://github.com/Zeex/samp-plugin-sdk.git sdk
+  ```
+
 - **Source files required for compilation:** `index.cpp` (which includes
   `src/*.cpp`) **and** the SA-MP Plugin SDK implementation `sdk/amxplugin.cpp`
   (along with `sdk/plugincommon.h` and `sdk/amx/amx.h`).
@@ -219,15 +229,25 @@ stack.
   cd js && npm test
   ```
 
-- **SA-MP server integration tests** (`js/test/`) — require a running local
-  SA-MP server with `pawn-mocker` loaded (not executed in CI):
+- **SA-MP server integration tests** (`tests/test_gamemode.pwn` + `js/test/`) —
+  require a running local SA-MP server with `pawn-mocker` loaded (not executed
+  in CI). Always run Jest with `--runInBand` because the plugin accepts only
+  one TCP client connection at a time:
 
   ```bash
-  cd js && npm run test:integration
+  cd js && npx jest test/ --runInBand
+  # or: npm run test:integration
   ```
 
 ## Limitations
 
+- **Single client connection:** The plugin accepts only one TCP client at a
+  time; a new connection replaces the previous one. When running multiple Jest
+  test files against a live server, run Jest sequentially with `--runInBand`
+  (`npx jest --runInBand`) so parallel workers do not disconnect each other.
+- **Required bounds for string `writes`:** Every `writes` entry with
+  `type: 's'` must specify either `maxLen` (`> 0`) or `sizeParam` (`>= 1`) to
+  prevent overwriting adjacent AMX memory.
 - Targets the **gamemode AMX only** (filterscripts are ignored). Multi-AMX is
   not supported.
 - Up to **512** natives can be mocked simultaneously (`MAX_MOCKED_NATIVES`).

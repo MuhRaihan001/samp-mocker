@@ -200,27 +200,30 @@ static void AcceptNewConnection() {
 static void ProcessLine(const std::string &line) {
     if (line.empty()) return;
 
-    json response;
     json cmd;
-    bool cmdParsedOk = true;
-
     try {
         cmd = json::parse(line);
-    } catch (const std::exception &e) {
-        cmdParsedOk = false;
-        response["error"] = std::string("JSON parse error: ") + e.what();
+    } catch (const std::exception &) {
+        // Reject non-JSON traffic immediately (e.g., cross-protocol HTTP POST from a browser)
+        // so subsequent lines in the same stream (such as an HTTP body) are never processed.
+        DisconnectClient("invalid JSON frame");
+        return;
     }
 
-    if (cmdParsedOk) {
-        try {
-            response = Dispatch(cmd);
-        } catch (const std::exception &e) {
-            response = json::object();
-            response["error"] = std::string("dispatch error: ") + e.what();
-        }
-        if (cmd.is_object() && cmd.contains("id")) {
-            response["id"] = cmd["id"];
-        }
+    if (!cmd.is_object()) {
+        DisconnectClient("non-object JSON frame");
+        return;
+    }
+
+    json response;
+    try {
+        response = Dispatch(cmd);
+    } catch (const std::exception &e) {
+        response = json::object();
+        response["error"] = std::string("dispatch error: ") + e.what();
+    }
+    if (cmd.contains("id")) {
+        response["id"] = cmd["id"];
     }
 
     SendResponse(response);

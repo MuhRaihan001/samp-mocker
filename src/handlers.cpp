@@ -427,6 +427,11 @@ static bool ParseWritesConfig(const json &writesJson, std::vector<MockWrite> &ou
             parsed.sizeParam = (int)sizeParam;
         }
 
+        if (valueType == MockValueType::String && parsed.maxLen <= 0 && parsed.sizeParam <= 0) {
+            outError["error"] = prefix + " with type 's' requires either 'maxLen' (> 0) or 'sizeParam' (>= 1)";
+            return false;
+        }
+
         outWrites.push_back(std::move(parsed));
     }
 

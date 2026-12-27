@@ -543,11 +543,24 @@ int main() {
             {"writes", json::array({{{"param", 1}, {"type", "z"}, {"value", 1}}})}
         }).contains("error"));
 
-        // Mismatched write value type
+        // Mismatched write value types (int with string, string with int)
         assert(Dispatch({
             {"action", "mocknative"},
             {"name", "GetPlayerMoney"},
             {"writes", json::array({{{"param", 1}, {"type", "i"}, {"value", "bad"}}})}
+        }).contains("error"));
+
+        assert(Dispatch({
+            {"action", "mocknative"},
+            {"name", "GetPlayerMoney"},
+            {"writes", json::array({{{"param", 2}, {"type", "s"}, {"value", 5}, {"maxLen", 16}}})}
+        }).contains("error"));
+
+        // String write missing both maxLen and sizeParam (buffer overflow protection)
+        assert(Dispatch({
+            {"action", "mocknative"},
+            {"name", "GetPlayerMoney"},
+            {"writes", json::array({{{"param", 2}, {"type", "s"}, {"value", "unbounded"}}})}
         }).contains("error"));
 
         // maxLen on non-string
@@ -699,6 +712,37 @@ int main() {
 
         CloseSockets();
         std::cout << "[PASS] MAX_RECV_BUFFER overflow disconnects cleanly and accepts new connections\n";
+
+        // 10c. Cross-protocol HTTP POST protection: non-JSON first line disconnects immediately
+        // and MUST NOT execute JSON payload in the HTTP body!
+        assert(InitListenSocket(testPort));
+        SocketHandle httpCli = ConnectLocalhost(testPort);
+        std::string fakeHttpPost =
+            "POST / HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(testPort) + "\r\n"
+            "Content-Type: text/plain\r\n"
+            "\r\n"
+            "{\"action\":\"mocknative\",\"name\":\"GetPlayerMoney\",\"returnValue\":9999}\n";
+        assert(SendAll(httpCli, fakeHttpPost));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        PollSocket();
+        assert(g_clientSocket == INVALID_SOCKET_HANDLE);
+        assert(g_recvBuffer.empty());
+        // Verify the JSON command inside the HTTP body was NEVER executed
+        assert(Dispatch({{"action", "getnativecalls"}, {"name", "GetPlayerMoney"}}).contains("error"));
+        closesocket(httpCli);
+
+        // Legitimate client can still connect after HTTP rejection
+        SocketHandle okCli = ConnectLocalhost(testPort);
+        assert(SendAll(okCli, "{\"action\":\"ping\",\"id\":100}\n"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        PollSocket();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::string okResp = RecvAvailable(okCli);
+        assert(okResp.find("\"pong\":true") != std::string::npos);
+        closesocket(okCli);
+        CloseSockets();
+        std::cout << "[PASS] Cross-protocol HTTP POST disconnects on first non-JSON line without executing body\n";
     }
 
     AmxUnload(&gmImg.amx);
