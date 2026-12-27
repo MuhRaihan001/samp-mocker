@@ -13,20 +13,26 @@ static bool IsGamemodeAmx(AMX *amx) {
     if (!amx || !amx->base) return false;
 
     int idx = 0;
-    // Filterscripts define OnFilterScriptInit / OnFilterScriptExit — never select them.
-    if (amx_FindPublic(amx, "OnFilterScriptInit", &idx) == AMX_ERR_NONE ||
-        amx_FindPublic(amx, "OnFilterScriptExit", &idx) == AMX_ERR_NONE) {
-        return false;
-    }
-
-    // Gamemodes define OnGameModeInit / OnGameModeExit, or have a main() entry point (cip >= 0).
+    // Check gamemode indicators FIRST: many Pawn includes (YSI, foreach, sscanf, etc.)
+    // also define OnFilterScriptInit inside gamemodes for dual-mode compatibility.
     if (amx_FindPublic(amx, "OnGameModeInit", &idx) == AMX_ERR_NONE ||
         amx_FindPublic(amx, "OnGameModeExit", &idx) == AMX_ERR_NONE) {
         return true;
     }
 
+    // Gamemodes have a main() entry point (cip >= 0); filterscripts have cip == -1.
     AMX_HEADER *hdr = GetHeader(amx);
-    return hdr && hdr->cip >= 0;
+    if (hdr && hdr->cip >= 0) {
+        return true;
+    }
+
+    // Pure filterscripts (no OnGameModeInit/Exit and no main()) are ignored.
+    if (amx_FindPublic(amx, "OnFilterScriptInit", &idx) == AMX_ERR_NONE ||
+        amx_FindPublic(amx, "OnFilterScriptExit", &idx) == AMX_ERR_NONE) {
+        return false;
+    }
+
+    return false;
 }
 
 PLUGIN_EXPORT unsigned int PLUGIN_CALL Supports() {
@@ -56,10 +62,10 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData) {
             if (parsed >= 0) {
                 g_maxCallLog = (size_t)parsed;
             } else {
-                logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_CALL_LOG must be >= 0, using default %zu", g_maxCallLog);
+                logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_CALL_LOG must be >= 0, using default %u", (unsigned int)g_maxCallLog);
             }
         } catch (...) {
-            logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_CALL_LOG invalid, using default %zu", g_maxCallLog);
+            logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_CALL_LOG invalid, using default %u", (unsigned int)g_maxCallLog);
         }
     }
 
@@ -69,10 +75,10 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData) {
             if (parsed > 0) {
                 g_maxRequestsPerTick = (size_t)parsed;
             } else {
-                logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_REQUESTS_PER_TICK must be > 0, using default %zu", g_maxRequestsPerTick);
+                logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_REQUESTS_PER_TICK must be > 0, using default %u", (unsigned int)g_maxRequestsPerTick);
             }
         } catch (...) {
-            logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_REQUESTS_PER_TICK invalid, using default %zu", g_maxRequestsPerTick);
+            logprintf("[PAWN-MOCKER] PAWN_MOCKER_MAX_REQUESTS_PER_TICK invalid, using default %u", (unsigned int)g_maxRequestsPerTick);
         }
     }
 
@@ -80,8 +86,8 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData) {
         return false;
     }
 
-    logprintf("[PAWN-MOCKER] listening on 127.0.0.1:%d (maxRecvBuffer=%zu, maxCallLog=%zu, maxReqPerTick=%zu)",
-        PAWN_MOCKER_PORT, MAX_RECV_BUFFER, g_maxCallLog, g_maxRequestsPerTick);
+    logprintf("[PAWN-MOCKER] listening on 127.0.0.1:%d (maxRecvBuffer=%u, maxCallLog=%u, maxReqPerTick=%u)",
+        PAWN_MOCKER_PORT, (unsigned int)MAX_RECV_BUFFER, (unsigned int)g_maxCallLog, (unsigned int)g_maxRequestsPerTick);
     return true;
 }
 

@@ -389,11 +389,11 @@ int main() {
     assert(g_amx == nullptr);
     std::cout << "[PASS] AmxLoad ignores filterscript loaded before gamemode\n";
 
-    // 3. Gamemode selected + SYSREQ.D disabled + before/after mock + unmock
+    // 3. Gamemode selected (even when includes also define OnFilterScriptInit) + SYSREQ.D disabled + before/after mock + unmock
     FakeAmxImage gmImg;
     gmImg.Build(
         false,
-        {"CallMoney", "CallHealth", "CallName", "OnGameModeInit"},
+        {"CallMoney", "CallHealth", "CallName", "OnGameModeInit", "OnFilterScriptInit"},
         {
             {"GetPlayerMoney", Original_GetMoney},
             {"GetPlayerHealthFloat", Original_GetHealth},
